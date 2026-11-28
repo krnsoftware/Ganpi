@@ -107,84 +107,84 @@ class KLine: CustomStringConvertible {
     }
     
     // KTextView.draw()から利用される描画メソッド
+    
     func draw(at point: CGPoint, in bounds: CGRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         guard let ctLine = self.ctLine else { return }
-        guard let textStorageRef = _textStorageRef else { log("_textStorageRef is nil.", from: self); return }
-        guard let layoutManager = _layoutManager else { log("_layoutManager is nil.", from: self); return }        
-        
-        func _alignToDevicePixel(_ yFromTop: CGFloat) -> CGFloat {
-            // ウインドウが無いケースもあるので 1.0 をフォールバック
-            let scale = NSApp.mainWindow?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 1.0
-            return (yFromTop * scale).rounded(.toNearestOrAwayFromZero) / scale
+        guard let textStorageRef = _textStorageRef else {
+            log("_textStorageRef is nil.", from: self)
+            return
         }
-        
+        guard let layoutManager = _layoutManager else {
+            log("_layoutManager is nil.", from: self)
+            return
+        }
+
         context.saveGState()
+        defer { context.restoreGState() }
+
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
-        
-        // ← ここを CTFontGetAscent(baseFont) ではなく、CTLine の実測に
-        var asc: CGFloat = 0, des: CGFloat = 0, lead: CGFloat = 0
-        _ = CTLineGetTypographicBounds(ctLine, &asc, &des, &lead)
-        
-        // 空行ガード：CTLine が実質空（asc/des ≒ 0）のときはベースフォントで補う
-        if asc == 0 && des == 0 {
-            let font = textStorageRef.baseFont
-            asc = CTFontGetAscent(font)
-            des = CTFontGetDescent(font)
-        }
-        
-        // 後述の「ピクセル合わせ」を噛ませたベースライン
-        let baselineFromTop = point.y + asc
-        let baselineAligned = _alignToDevicePixel(baselineFromTop)
-        
-        let lineOriginY = bounds.height - baselineAligned
-        //context.textPosition = CGPoint(x: point.x, y: lineOriginY)
-        context.textPosition = CGPoint(x: point.x + wordWrapOffset, y: lineOriginY)
-        
+
+        // 基本フォントのアセントからベースラインを決定。
+        let lineOriginY = bounds.height - point.y - textStorageRef.baseFont.ascender
+
+        context.textPosition = CGPoint(
+            x: point.x + wordWrapOffset,
+            y: lineOriginY
+        )
+
         CTLineDraw(ctLine, context)
-        
-        
+
         // 不可視文字を表示。
         if layoutManager.showInvisibleCharacters {
-            let newlineChar:Character = "\n"
+            let newlineChar: Character = "\n"
             var index = 0
+
             for i in range.lowerBound..<range.upperBound {
-                guard let char = textStorageRef[i] else { log("textStorageRef[\(i)] is nil."); return }
-                
-                if let ctLine = textStorageRef.invisibleCharacters?.ctLine(for: char) {
-                    // 1) その文字の実アドバンス幅（レイアウト済み値）を取得
-                    let x0 = _cachedOffsets[index]
-                    let x1: CGFloat = (index + 1 < _cachedOffsets.count) ? _cachedOffsets[index + 1] : x0
-                    let advance = max(x1 - x0, 0)
-                    
-                    // 2) 代替CTLineのタイポ幅を取得
-                    var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-                    let placeholderWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
-                    
-                    // 3) 箱の中央に置く（advance が小さい場合は左寄せにフォールバック）
-                    let dx = max((advance - placeholderWidth) * 0.5, 0)
-                    
-                    //context.textPosition = CGPoint(x: point.x + x0 + dx, y: lineOriginY)
-                    context.textPosition = CGPoint(x: point.x + x0 + dx + wordWrapOffset, y: lineOriginY)
-                    CTLineDraw(ctLine, context)
+                guard let char = textStorageRef[i] else {
+                    log("textStorageRef[\(i)] is nil.")
+                    return
                 }
+
+                if let placeholderLine = textStorageRef.invisibleCharacters?.ctLine(for: char) {
+                    let x0 = _cachedOffsets[index]
+                    let x1 = (index + 1 < _cachedOffsets.count)
+                        ? _cachedOffsets[index + 1] : x0
+                    let advance = max(x1 - x0, 0)
+
+                    let placeholderWidth = CGFloat(
+                        CTLineGetTypographicBounds(placeholderLine, nil, nil, nil)
+                    )
+
+                    let dx = max((advance - placeholderWidth) * 0.5, 0)
+
+                    context.textPosition = CGPoint(
+                        x: point.x + x0 + dx + wordWrapOffset,
+                        y: lineOriginY
+                    )
+
+                    CTLineDraw(placeholderLine, context)
+                }
+
                 index += 1
             }
-            // 改行文字を表示
-            if range.upperBound < textStorageRef.count, textStorageRef[range.upperBound] == newlineChar {
-                if let newlineCTChar = textStorageRef.invisibleCharacters?.ctLine(for: newlineChar) {
-                    //context.textPosition = CGPoint(x: point.x + _cachedOffsets.last!, y: lineOriginY)
-                    context.textPosition = CGPoint(x: point.x + _cachedOffsets.last! + wordWrapOffset, y: lineOriginY)
-                    CTLineDraw(newlineCTChar, context)
+
+            // 改行文字を表示。
+            if range.upperBound < textStorageRef.count,
+               textStorageRef[range.upperBound] == newlineChar {
+                if let newlineLine = textStorageRef.invisibleCharacters?.ctLine(for: newlineChar) {
+                    context.textPosition = CGPoint(
+                        x: point.x + _cachedOffsets.last! + wordWrapOffset,
+                        y: lineOriginY
+                    )
+
+                    CTLineDraw(newlineLine, context)
                 }
             }
         }
-        
-        context.restoreGState()
     }
+
     
     // 長大行は全文字の位置を計算せず、折返し境界だけを二分探索する。
     // 各境界は従来どおり Character 単位とし、Core Text で位置を求める。
@@ -364,48 +364,42 @@ final class KFakeLine : KLine {
     
     // KFakeLine は TextStorage 上の range を持たないため、
     // 自前の文字列と offsets で不可視文字を描画する。
+    
     override func draw(at point: CGPoint, in bounds: CGRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         guard let ctLine = self.ctLine else { return }
-        guard let textStorageRef = _textStorageRef else { log("_textStorageRef is nil.", from: self); return }
-        guard let layoutManager = _layoutManager else { log("_layoutManager is nil.", from: self); return }
-
-        func _alignToDevicePixel(_ yFromTop: CGFloat) -> CGFloat {
-            let scale = NSApp.mainWindow?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 1.0
-            return (yFromTop * scale).rounded(.toNearestOrAwayFromZero) / scale
+        guard let textStorageRef = _textStorageRef else {
+            log("_textStorageRef is nil.", from: self)
+            return
+        }
+        guard let layoutManager = _layoutManager else {
+            log("_layoutManager is nil.", from: self)
+            return
         }
 
         context.saveGState()
+        defer { context.restoreGState() }
+
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
 
-        var asc: CGFloat = 0, des: CGFloat = 0, lead: CGFloat = 0
-        _ = CTLineGetTypographicBounds(ctLine, &asc, &des, &lead)
+        // 基本フォントのアセントからベースラインを決定。
+        let lineOriginY = bounds.height - point.y - textStorageRef.baseFont.ascender
 
-        if asc == 0 && des == 0 {
-            let font = textStorageRef.baseFont
-            asc = CTFontGetAscent(font)
-            des = CTFontGetDescent(font)
-        }
-
-        let baselineFromTop = point.y + asc
-        let baselineAligned = _alignToDevicePixel(baselineFromTop)
-
-        let lineOriginY = bounds.height - baselineAligned
-        context.textPosition = CGPoint(x: point.x + wordWrapOffset, y: lineOriginY)
+        context.textPosition = CGPoint(
+            x: point.x + wordWrapOffset,
+            y: lineOriginY
+        )
 
         CTLineDraw(ctLine, context)
 
-        // 不可視文字を表示（FakeLine は自前文字列で描く）
+        // 不可視文字を表示。
         if layoutManager.showInvisibleCharacters {
             let s = _attributedString.string
-
-            // _cachedOffsets は「文字数 + 1」を前提（initでその形で作っている）
             let maxIndex = min(s.count, max(0, _cachedOffsets.count - 1))
 
             var i = 0
+
             for ch in s {
                 if i >= maxIndex { break }
 
@@ -414,21 +408,25 @@ final class KFakeLine : KLine {
                     let x1 = _cachedOffsets[i + 1]
                     let advance = max(x1 - x0, 0)
 
-                    var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-                    let placeholderWidth = CGFloat(CTLineGetTypographicBounds(placeholderLine, &ascent, &descent, &leading))
+                    let placeholderWidth = CGFloat(
+                        CTLineGetTypographicBounds(placeholderLine, nil, nil, nil)
+                    )
 
                     let dx = max((advance - placeholderWidth) * 0.5, 0)
 
-                    context.textPosition = CGPoint(x: point.x + x0 + dx + wordWrapOffset, y: lineOriginY)
+                    context.textPosition = CGPoint(
+                        x: point.x + x0 + dx + wordWrapOffset,
+                        y: lineOriginY
+                    )
+
                     CTLineDraw(placeholderLine, context)
                 }
 
                 i += 1
             }
         }
-
-        context.restoreGState()
     }
+
     
     
     init(attributedString: NSAttributedString, hardLineIndex: Int, softLineIndex: Int, wordWrapOffset: CGFloat, layoutManager: KLayoutManager, textStorageRef: KTextStorageReadable) {
