@@ -46,6 +46,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
     case yamaha = "com.ganpi.yamaha-router-config"
     case cisco  = "com.ganpi.cisco-ios-config"
     case log    = "com.ganpi.log"
+    case swift = "public.swift-source"
 
 
     // extensions for every type.
@@ -65,6 +66,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .yamaha: return []
         case .cisco: return []
         case .log: return []
+        case .swift: return ["swift"]
         }
     }
 
@@ -95,6 +97,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .yamaha: return "Yamaha"
         case .cisco: return "Cisco"
         case .log: return "Log"
+        case .swift: return "Swift"
         }
     }
 
@@ -140,6 +143,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
             .yamaha : "yamaha",
             .cisco  : "cisco",
             .log    : "log",
+            .swift : "swift",
         ]
         // 設定名 → enum
         static let reverse: [String : KSyntaxType] = {
@@ -166,6 +170,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .yamaha: return KSyntaxParserYamaha(storage: storage)
         case .cisco: return KSyntaxParserCisco(storage: storage)
         case .log:  return KSyntaxParserLog(storage: storage)
+        case .swift: return KSyntaxParserSwift(storage: storage)
         }
     }
 
@@ -278,6 +283,8 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
              return .php
         case "node", "nodejs", "deno", "bun":
             return .typescript
+        case "swift":
+            return .swift
         default:
             return nil
         }
@@ -656,7 +663,6 @@ class KSyntaxParser {
             for raw in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
                 let s = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
                 if s.isEmpty { continue }
-                if s.hasPrefix("#") { continue }
                 lines.append(s)
             }
             return lines

@@ -315,6 +315,25 @@
     <string>$(PRODUCT_MODULE_NAME).Document</string>
   </dict>
     
+  <!-- 14) Swift -->
+  <dict>
+    <key>CFBundleTypeName</key>
+    <string>Swift</string>
+    <key>CFBundleTypeRole</key>
+    <string>Editor</string>
+    <key>LSHandlerRank</key>
+    <string>Alternate</string>
+    <key>CFBundleTypeExtensions</key>
+    <array>
+        <string>swift</string>
+    </array>
+    <key>LSItemContentTypes</key>
+    <array>
+        <string>public.swift-source</string>
+    </array>
+    <key>NSDocumentClass</key>
+    <string>$(PRODUCT_MODULE_NAME).Document</string>
+  </dict>
   </array>
   
   <key>UTExportedTypeDeclarations</key>

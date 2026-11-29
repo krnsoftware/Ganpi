@@ -1,7 +1,3 @@
-# Ganpi keyword list for PHP
-# UTF-8 / LF. Lines beginning with # are comments. Empty lines are ignored.
-
-# control
 if
 else
 elseif
@@ -28,7 +24,7 @@ yield
 goto
 match
 
-# declaration
+
 function
 fn
 class
@@ -51,7 +47,7 @@ const
 var
 global
 
-# language / builtin
+
 new
 clone
 instanceof
@@ -79,7 +75,7 @@ null
 self
 parent
 
-# types
+
 int
 float
 string
@@ -90,7 +86,7 @@ object
 mixed
 never
 
-# magic constants
+
 __LINE__
 __FILE__
 __DIR__

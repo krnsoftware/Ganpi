@@ -1,5 +1,3 @@
-# CSS keywords / at-rules (UTF-8, LF)
-
 @charset
 @color-profile
 @container
