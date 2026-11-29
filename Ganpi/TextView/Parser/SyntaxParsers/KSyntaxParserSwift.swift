@@ -868,7 +868,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
     // MARK: - 字句解析
 
     // 状態更新と着色で同じ解析処理を使用する。
-    // 現段階では補間式も文字列色とする（A案）。
+    // 文字列補間の区切りは文字列色、補間式内部は通常コードと同じ色を使用する。
     private func parseLine(bytes: [UInt8],
                            lineRange: Range<Int>,
                            startState: KEndState,
@@ -881,9 +881,6 @@ final class KSyntaxParserSwift: KSyntaxParser {
         var state = startState
         // 物理行の先頭では式の開始を許す。直前のトークンで保守的に更新する。
         var expectsExpression = true
-        var stringDepth = state.reduce(into: 0) { count, frame in
-            if case .string = frame { count += 1 }
-        }
 
         // 連続した同色の範囲をまとめ、長い文字列でも span を細分化しない。
         var pending: (range: Range<Int>, role: KFunctionalColor)? = nil
@@ -893,8 +890,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
         }
         func paint(_ range: Range<Int>, role: KFunctionalColor? = nil) {
             guard emit != nil, !range.isEmpty else { return }
-            // B案ではここで補間式内部の通常色を抑制しないように変更する。
-            guard let effectiveRole = stringDepth > 0 ? .string : role else {
+            // 呼び出し側で決定した色をそのまま使用する。
+            guard let effectiveRole = role else {
                 flush()
                 return
             }
@@ -979,7 +976,6 @@ final class KSyntaxParserSwift: KSyntaxParser {
                         paint(start..<i, role: .string)
                         emitted = true
                         state.removeLast()
-                        stringDepth -= 1
                         expectsExpression = false
                         break
                     }
@@ -1085,7 +1081,6 @@ final class KSyntaxParserSwift: KSyntaxParser {
                         let hashCount = quoteIndex - i
                         i = quoteIndex + quotes
                         state.append(.string(hashCount: hashCount, multiline: quotes == 3))
-                        stringDepth += 1
                         if outerCode { structureEmit(start..<i, .literal) }
                         paint(start..<i, role: .string)
                         continue
