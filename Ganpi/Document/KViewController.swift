@@ -551,13 +551,36 @@ final class KViewController: NSViewController, NSUserInterfaceValidations, NSSpl
     @objc private func openSyntaxMenuFromButton(_ sender: NSButton) {
         guard let doc = _document else { return }
         let menu = NSMenu()
-        for ty in KSyntaxType.allCases {
-            let item = NSMenuItem(title: ty.string, action: #selector(didChooseSyntax(_:)), keyEquivalent: "")
+        let listedTypes = KPreference.shared.syntaxList()
+        let listedSet = Set(listedTypes)
+
+        func makeItem(_ type: KSyntaxType) -> NSMenuItem {
+            let item = NSMenuItem(title: type.string, action: #selector(didChooseSyntax(_:)), keyEquivalent: "")
             item.target = self
-            item.state = (ty == doc.syntaxType) ? .on : .off
-            item.representedObject = ty
-            menu.addItem(item)
+            item.state = (type == doc.syntaxType) ? .on : .off
+            item.representedObject = type
+            return item
         }
+
+        for type in listedTypes {
+            menu.addItem(makeItem(type))
+        }
+
+        // リストにない言語も Other から手動選択できる。
+        let otherTypes = KSyntaxType.allCases.filter { !listedSet.contains($0) }
+        if !otherTypes.isEmpty {
+            let submenu = NSMenu()
+            for type in otherTypes {
+                submenu.addItem(makeItem(type))
+            }
+
+            let otherItem = NSMenuItem(title: "Other", action: nil, keyEquivalent: "")
+            otherItem.submenu = submenu
+            otherItem.state = otherTypes.contains(doc.syntaxType) ? .on : .off
+            menu.addItem(.separator())
+            menu.addItem(otherItem)
+        }
+
         popUp(menu, from: sender)
     }
 

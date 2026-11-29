@@ -21,6 +21,7 @@ enum KPrefKey {
     // ============================
 
     case systemAutoDetectionFileType
+    case systemAutoDetectionExclude
 
 
     // ============================
@@ -33,6 +34,7 @@ enum KPrefKey {
     case documentNewline
     case documentCharacterCode
     case documentFileType
+    case documentSyntaxList
 
     case documentShowLineNumber
     case documentRejectFontChange
@@ -144,6 +146,8 @@ enum KPrefKey {
         // ---- system ----
         case .systemAutoDetectionFileType:
             return "system.auto_detection.file_type"
+        case .systemAutoDetectionExclude:
+            return "system.auto_detection.exclude"
 
         // ---- document ----
         case .documentSizeHeight:
@@ -157,6 +161,8 @@ enum KPrefKey {
             return "document.character_code"
         case .documentFileType:
             return "document.file_type"
+        case .documentSyntaxList:
+            return "document.syntax_list"
 
         case .documentShowLineNumber:
             return "document.show_line_number"

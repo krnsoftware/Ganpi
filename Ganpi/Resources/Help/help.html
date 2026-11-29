@@ -182,7 +182,7 @@ Ganpiで扱うことのできる文字コード・改行コード・ドキュメ
 <ul>
 <li>文字コード : S-JIS, JIS(ISO-2022JP), EUC-JP, UTF-8(Unicode), UTF-16(Unicode), UTF-32(Unicode)</li>
 <li>改行コード ： LF, CR, CR-LF</li>
-<li>ドキュメントタイプ : Plain, Ruby, HTML/XML, PHP, INI, Shell Script, Python, TypeScript, CSS, YAML, JSON, Yamaha, CISCO, Log</li>
+<li>ドキュメントタイプ : Plain, Ruby, HTML/XML, PHP, INI, Shell Script, Python, TypeScript, CSS, YAML, JSON, Yamaha, CISCO, Log, Swift</li>
 </ul>
 <p>
 文字コード・改行コードについては、変更するとドキュメントが変更済みの状態になりますが、実際に変更されたテキストデータが保存されるのは次回の保存時になります。変換できない文字は代替文字"?"に置き換えられます。
@@ -192,6 +192,12 @@ Ganpiで扱うことのできる文字コード・改行コード・ドキュメ
 </p>
 <p>
 ドキュメントタイプについては、変更すると即座にカラーリングなどの機能がその言語用に切り替わりますが、見た目と機能が変わるだけで実際のデータには一切手を加えません。ファイルの拡張子を変更することもありません。
+</p>
+<p>
+user.iniのdocument.syntax_listにシンタックスタイプをカンマ区切りで指定すると、メニューを指定順に表示できます。記載のないタイプはOtherに表示されます。plainを省略した場合は先頭に補われます。
+</p>
+<p>
+system.auto_detection.excludeには、自動判定から除外するシンタックスタイプをカンマ区切りで指定できます。除外したタイプと判定されたファイルはPlainで開きますが、手動選択は可能です。既に開いている文書のタイプは設定を再読み込みしても変わりません。
 </p>
 <p>
 ドキュメントタイプについては、それぞれの形式について個別に下記の機能が実装されています。

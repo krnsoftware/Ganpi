@@ -32,6 +32,9 @@ final class KPreference {
     private var _colorCache: [String : NSColor] = [:]
     private var _fontCache:  [String : NSFont]  = [:]
 
+    private var _syntaxList: [KSyntaxType] = KSyntaxType.allCases
+    private var _autoDetectionExcludedSyntaxTypes: Set<KSyntaxType> = []
+
     private init() {
 
         _defaultINI = Bundle.main.url(forResource: "default", withExtension: "ini")!
@@ -77,6 +80,13 @@ final class KPreference {
 
         loadOne(dict: defaultDict, into: &_defaultValues)
         loadOne(dict: userDict,    into: &_userValues)
+
+        _syntaxList = parseSyntaxList(.documentSyntaxList)
+        if !_syntaxList.contains(.plain) {
+            _syntaxList.insert(.plain, at: 0)
+        }
+        _autoDetectionExcludedSyntaxTypes = Set(parseSyntaxList(.systemAutoDetectionExclude))
+        _autoDetectionExcludedSyntaxTypes.remove(.plain)
         
     }
 
@@ -247,6 +257,37 @@ final class KPreference {
         if let type = KSyntaxType.fromSetting(string(.documentFileType)) { return type }
         log("Invalid syntaxType/documentFileType",from:self)
         return .plain
+    }
+
+    // メニュー表示順と自動判定の除外リストは独立して扱う。
+    func syntaxList() -> [KSyntaxType] {
+        return _syntaxList
+    }
+
+    func isAutoDetectionExcluded(_ type: KSyntaxType) -> Bool {
+        return _autoDetectionExcludedSyntaxTypes.contains(type)
+    }
+
+    // カンマ区切りの言語名を順序付きで読み込む。
+    private func parseSyntaxList(_ key: KPrefKey) -> [KSyntaxType] {
+        var result: [KSyntaxType] = []
+        var seen: Set<KSyntaxType> = []
+
+        for part in string(key).split(separator: ",") {
+            let name = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { continue }
+
+            guard let type = KSyntaxType.fromSetting(name) else {
+                KLog.shared.log(id: "preferences", message: "Unknown syntax type '\(name)' in \(key.rawKey ?? "?").")
+                continue
+            }
+
+            if seen.insert(type).inserted {
+                result.append(type)
+            }
+        }
+
+        return result
     }
 
     // -------- resolver（本丸）

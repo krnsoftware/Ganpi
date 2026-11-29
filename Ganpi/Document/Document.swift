@@ -200,7 +200,8 @@ class Document: NSDocument {
         if prefs.bool(.systemAutoDetectionFileType) {
             // シンタックスタイプを推定
             let fileExt = fileURL?.pathExtension
-            syntaxType = KSyntaxType.detect(fromTypeName: typeName, orExtension: fileExt, content: normalizedString)
+            let detectedType = KSyntaxType.detect(fromTypeName: typeName, orExtension: fileExt, content: normalizedString)
+            syntaxType = prefs.isAutoDetectionExcluded(detectedType) ? .plain : detectedType
         }
         
         // 読み込み完了（未変更状態へ）
