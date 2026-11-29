@@ -102,8 +102,7 @@ final class KCompletionController {
 
         // キャレットの位置が単語の最後である場合のみ動作する。
         if let range = parser.wordRange(at: _caretIndex), range.upperBound == _caretIndex {
-            let prefixSlice = storage.skeletonString.bytes(in: range)
-            let prefixBytes = Array(prefixSlice)
+            guard let prefixBytes = parser.completionPrefixBytes(in: range) else { return }
 
             guard prefixBytes.count >= parser.completionMinPrefixLength else { return }
 

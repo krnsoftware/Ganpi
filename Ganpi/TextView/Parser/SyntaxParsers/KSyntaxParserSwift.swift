@@ -169,6 +169,100 @@ final class KSyntaxParserSwift: KSyntaxParser {
         return spans
     }
 
+    // MARK: - 単語範囲と補完
+
+    // 単語範囲は skeleton の位置に合わせる。バッククォートは範囲に含めない。
+    private static func isWordPrefix(_ byte: UInt8) -> Bool {
+        byte == FC.at || byte == FC.numeric || byte == FC.dollar
+    }
+
+    private static func isWordStart(_ byte: UInt8, prefix: UInt8?) -> Bool {
+        prefix == FC.dollar ? byte.isIdentPartAZ09_ : byte.isIdentStartAZ_
+    }
+
+    override func wordRange(at index: Int) -> Range<Int>? {
+        let bytes = storage.skeletonString.bytes
+        guard index >= 0, index <= bytes.count, !bytes.isEmpty else { return nil }
+
+        func containing(_ position: Int) -> Range<Int>? {
+            guard position >= 0, position < bytes.count else { return nil }
+            var left = position
+            var right = position
+
+            if Self.isWordPrefix(bytes[position]) {
+                // 接頭辞の位置でも、直後に識別子があれば同じ範囲を返す。
+                right += 1
+            } else if bytes[position].isIdentPartAZ09_ {
+                while left > 0, bytes[left - 1].isIdentPartAZ09_ { left -= 1 }
+                if left > 0, Self.isWordPrefix(bytes[left - 1]) { left -= 1 }
+                right += 1
+            } else {
+                return nil
+            }
+
+            let prefix = Self.isWordPrefix(bytes[left]) ? bytes[left] : nil
+            let coreStart = prefix == nil ? left : left + 1
+            guard coreStart < bytes.count,
+                  Self.isWordStart(bytes[coreStart], prefix: prefix) else { return nil }
+            right = max(right, coreStart + 1)
+            while right < bytes.count, bytes[right].isIdentPartAZ09_ { right += 1 }
+            return left..<right
+        }
+
+        // 文字位置を優先し、単語の直後（文書末尾を含む）では直前を参照する。
+        return containing(index) ?? containing(index - 1)
+    }
+
+    override var completionNeedsOriginalCharacters: Bool { true }
+
+    // 非ASCII文字を a に置換した skeleton から補完語を作らない。
+    // Unicode 識別子の選択範囲は近似的に扱うが、補完は当面 ASCII に限定する。
+    private static func isASCII(_ characters: ArraySlice<Character>) -> Bool {
+        characters.allSatisfy { character in
+            character.unicodeScalars.count == 1
+                && (character.unicodeScalars.first?.value ?? 128) < 128
+        }
+    }
+
+    override func completionPrefixBytes(in range: Range<Int>) -> [UInt8]? {
+        guard let original = storage[range], Self.isASCII(original) else { return nil }
+        return super.completionPrefixBytes(in: range)
+    }
+
+    // バックグラウンドで実行される。storage には触れず、不変のスナップショットだけを参照する。
+    override func buildCompletionCatalog(bytes: [UInt8],
+                                         minWordLength: Int,
+                                         maxWordLength: Int,
+                                         originalCharacters: ArraySlice<Character>?) -> [[UInt8]] {
+        guard let originalCharacters, originalCharacters.count == bytes.count else { return [] }
+        let base = originalCharacters.startIndex
+        var catalog: Set<[UInt8]> = []
+        var i = 0
+
+        while i < bytes.count {
+            let start = i
+            let byte = bytes[i]
+            let prefix = Self.isWordPrefix(byte) ? byte : nil
+            let coreStart = prefix == nil ? i : i + 1
+
+            // 数値から始まる英数字列もまとめて飛ばす（16進数などを単語にしない）。
+            guard coreStart < bytes.count, bytes[coreStart].isIdentPartAZ09_ else {
+                i += 1
+                continue
+            }
+            i = coreStart + 1
+            while i < bytes.count, bytes[i].isIdentPartAZ09_ { i += 1 }
+
+            let length = i - start
+            guard Self.isWordStart(bytes[coreStart], prefix: prefix),
+                  length >= minWordLength, length <= maxWordLength,
+                  Self.isASCII(originalCharacters[(base + start)..<(base + i)]) else { continue }
+            catalog.insert(Array(bytes[start..<i]))
+        }
+
+        return catalog.sorted { $0.lexicographicallyPrecedes($1) }
+    }
+
     // MARK: - 数値リテラル
 
     // 符号は演算子として扱う。小数点・指数部は成立する場合だけ取り込む。

@@ -701,6 +701,13 @@ class KSyntaxParser {
         _completionIsDirty = true
     }
 
+    // 言語によっては skeleton だけでは補完候補を復元できない。
+    var completionNeedsOriginalCharacters: Bool { false }
+
+    func completionPrefixBytes(in range: Range<Int>) -> [UInt8]? {
+        Array(storage.skeletonString.bytes(in: range))
+    }
+
     func startCompletionCatalogBuildIfNeeded() {
         if !_completionIsDirty { return }
         if _completionIsBuilding { return }
@@ -709,6 +716,9 @@ class KSyntaxParser {
         let skeleton = storage.skeletonString
         let slice = skeleton.bytes(in: 0..<skeleton.count)
         let bytes = Array(slice)
+        // ArraySlice は値型。必要なパーサにのみ編集前の不変スナップショットを渡す。
+        let originalCharacters: ArraySlice<Character>? = completionNeedsOriginalCharacters
+            ? storage.characterSlice : nil
 
         _completionIsBuilding = true
         _completionIsDirty = false
@@ -721,7 +731,10 @@ class KSyntaxParser {
         _completionQueue.async { [weak self] in
             guard let self else { return }
 
-            let docCatalog = buildCompletionCatalog(bytes: bytes, minWordLength: minLen, maxWordLength: maxLen)
+            let docCatalog = buildCompletionCatalog(bytes: bytes,
+                                                    minWordLength: minLen,
+                                                    maxWordLength: maxLen,
+                                                    originalCharacters: originalCharacters)
             let mergedCatalog = mergeSortedUniqueCatalogs(doc: docCatalog,
                                                           keywords: keywordCatalog,
                                                           completionWords: completionWordCatalog)
@@ -825,7 +838,11 @@ class KSyntaxParser {
         return low
     }
 
-    private func buildCompletionCatalog(bytes: [UInt8], minWordLength: Int, maxWordLength: Int) -> [[UInt8]] {
+    // バックグラウンドから呼び出す。オーバーライド時も storage に触れないこと。
+    func buildCompletionCatalog(bytes: [UInt8],
+                                minWordLength: Int,
+                                maxWordLength: Int,
+                                originalCharacters: ArraySlice<Character>?) -> [[UInt8]] {
         if bytes.isEmpty { return [] }
 
         var catalog: [[UInt8]] = []
