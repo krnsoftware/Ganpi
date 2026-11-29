@@ -43,6 +43,12 @@ final class KSyntaxParserSwift: KSyntaxParser {
         let oldLineCount = _knownLineCount ?? newLineCount
         _knownLineCount = newLineCount
 
+        let editedLine = skeleton.lineIndex(at: min(oldRange.lowerBound, skeleton.count))
+        let editedBlock = editedLine / _structureBlockSize
+        if editedBlock < _structureBlocks.count {
+            _structureBlocks.removeSubrange(editedBlock..<_structureBlocks.count)
+        }
+
         guard !_lineStates.isEmpty else { return }
 
         // 置換後の行範囲と行数差分から、置換前の行範囲を求める。
@@ -263,6 +269,461 @@ final class KSyntaxParserSwift: KSyntaxParser {
         return catalog.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
+    // MARK: - アウトライン・コンテキスト
+
+    private enum KStructureToken: Equatable {
+        case word, escapedWord, symbol, attribute, directive, literal, lineComment
+    }
+
+    private enum KDeclarationKind: Equatable {
+        case container, extensionType, function, initializer, deinitializer, subscriptDecl
+
+        var isContainer: Bool { self == .container || self == .extensionType }
+    }
+
+    private struct KPendingDeclaration {
+        let kind: KDeclarationKind
+        let keywordRange: Range<Int>
+        let isSingleton: Bool
+        var nameRange: Range<Int>? = nil
+        var nameFinished = false
+        var operatorName = false
+        var needsExtensionComponent = false
+        var continuesHeader = false
+    }
+
+    private struct KContext: Equatable {
+        var outer: Range<Int>? = nil
+        var inner: Range<Int>? = nil
+    }
+
+    private struct KBrace {
+        let context: KContext
+        let level: Int
+        let parenDepth: Int
+        let bracketDepth: Int
+        let suspendedDeclaration: KPendingDeclaration?
+    }
+
+    private struct KStructureState {
+        var lexical: KEndState = []
+        var context = KContext()
+        var braces: [KBrace] = []
+        var level = 0
+        var parenDepth = 0
+        var bracketDepth = 0
+        var pending: KPendingDeclaration? = nil
+        var hasPrefix = false
+        var isSingleton = false
+        var prefixParenBase: Int? = nil
+
+        var atBase: Bool {
+            parenDepth == (braces.last?.parenDepth ?? 0)
+                && bracketDepth == (braces.last?.bracketDepth ?? 0)
+        }
+    }
+
+    private struct KContextChange {
+        let index: Int
+        let context: KContext
+    }
+
+    private struct KStructureBlock {
+        let initialContext: KContext
+        let endState: KStructureState
+        let items: [KOutlineItem]
+        let changes: [KContextChange]
+    }
+
+    // 着色用キャッシュとは独立して、必要な区画まで構造を解析する。
+    // カーソル移動で全文を再走査しない。編集時は該当区画以降を破棄する。
+    private let _structureBlockSize = 128
+    private var _structureBlocks: [KStructureBlock] = []
+
+    private let _declarationModifiers: Set<String> = [
+        "public", "private", "fileprivate", "internal", "package", "open",
+        "final", "static", "override", "required", "convenience", "dynamic",
+        "mutating", "nonmutating", "nonisolated", "isolated", "distributed",
+        "indirect", "prefix", "postfix", "infix", "optional", "lazy", "weak",
+        "unowned", "borrowing", "consuming", "sending", "async"
+    ]
+
+    override func outline(in range: Range<Int>?) -> [KOutlineItem] {
+        let count = storage.skeletonString.count
+        guard count > 0 else { return [] }
+        if let range, range.isEmpty { return [] }
+        // 名前が複数行にまたがる場合も拾えるよう全文の構造を確定する。
+        ensureStructure(through: skeletonLineCount() - 1)
+        return _structureBlocks.flatMap { block in
+            guard let range else { return block.items }
+            return block.items.filter { $0.nameRange.overlaps(range) }
+        }
+    }
+
+    override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
+        let skeleton = storage.skeletonString
+        guard index >= 0, index <= skeleton.count, skeleton.count > 0 else { return (nil, nil) }
+        let line = skeleton.lineIndex(at: index)
+        ensureStructure(through: line)
+        let block = _structureBlocks[line / _structureBlockSize]
+        // 直前のコンテキスト変更を二分探索する。
+        var lo = 0
+        var hi = block.changes.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if block.changes[mid].index <= index { lo = mid + 1 }
+            else { hi = mid }
+        }
+        let context = lo == 0 ? block.initialContext : block.changes[lo - 1].context
+        let outer = context.outer.flatMap { storage[$0].map { String($0) } }
+        let inner = context.inner.flatMap { storage[$0].map { String($0) } }
+        // ステータスバーは outer と inner をそのまま連結する。
+        return (outer, inner.map { (outer == nil ? "" : ".") + $0 + "()" })
+    }
+
+    private func ensureStructure(through line: Int) {
+        let targetBlock = line / _structureBlockSize
+        guard targetBlock >= _structureBlocks.count else { return }
+        let skeleton = storage.skeletonString
+        let bytes = skeleton.bytes
+        let lineCount = skeletonLineCount()
+        var state = _structureBlocks.last?.endState ?? KStructureState()
+
+        while _structureBlocks.count <= targetBlock {
+            let firstLine = _structureBlocks.count * _structureBlockSize
+            let lastLine = min(firstLine + _structureBlockSize, lineCount)
+            let initialContext = state.context
+            var items: [KOutlineItem] = []
+            var changes: [KContextChange] = []
+            for lineIndex in firstLine..<lastLine {
+                scanStructureLine(bytes: bytes, lineRange: skeleton.lineRange(at: lineIndex),
+                                  isFirstLine: lineIndex == 0, state: &state,
+                                  items: &items, changes: &changes)
+            }
+            _structureBlocks.append(KStructureBlock(initialContext: initialContext, endState: state,
+                                                     items: items, changes: changes))
+        }
+    }
+
+    private func declarationContext(_ declaration: KPendingDeclaration, parent: KContext) -> KContext {
+        if declaration.kind.isContainer {
+            return KContext(outer: declaration.nameRange, inner: nil)
+        }
+        return KContext(outer: parent.outer, inner: declaration.nameRange)
+    }
+
+    private func isStructureOperator(_ byte: UInt8) -> Bool {
+        // ASCII 演算子。Unicode 演算子は skeleton では識別子に近似される。
+        switch byte {
+        case 0x2F, 0x3D, 0x2D, 0x2B, 0x21, 0x2A, 0x25, 0x3C, 0x3E,
+             0x26, 0x7C, 0x5E, 0x7E, 0x3F, 0x2E: return true
+        default: return false
+        }
+    }
+
+    private func markNameRange(bytes: [UInt8], comment: Range<Int>, line: Range<Int>) -> Range<Int>? {
+        guard bytes[line.lowerBound..<comment.lowerBound].allSatisfy({ isHorizontalSpace($0) }) else { return nil }
+        var start = comment.lowerBound + 2
+        var end = comment.upperBound
+        while start < end, isHorizontalSpace(bytes[start]) { start += 1 }
+        let prefix: [UInt8] = [77, 65, 82, 75, 58] // MARK:
+        guard prefix.count <= end - start,
+              bytes[start..<(start + prefix.count)].elementsEqual(prefix) else { return nil }
+        start += prefix.count
+        while start < end, isHorizontalSpace(bytes[start]) { start += 1 }
+        if start < end, bytes[start] == FC.minus {
+            start += 1
+            while start < end, isHorizontalSpace(bytes[start]) { start += 1 }
+        }
+        while end > start, isHorizontalSpace(bytes[end - 1]) { end -= 1 }
+        return start < end ? start..<end : nil
+    }
+
+    private func scanStructureLine(bytes: [UInt8], lineRange: Range<Int>, isFirstLine: Bool,
+                                   state: inout KStructureState,
+                                   items: inout [KOutlineItem], changes: inout [KContextChange]) {
+        var firstCode = true
+        var declarationStart = state.atBase && state.prefixParenBase == nil
+        var skipDirective = false
+        var shownContext = state.context
+
+        func show(_ context: KContext, at index: Int) {
+            guard shownContext != context else { return }
+            shownContext = context
+            if changes.last?.index == index {
+                changes[changes.count - 1] = KContextChange(index: index, context: context)
+            } else {
+                changes.append(KContextChange(index: index, context: context))
+            }
+        }
+
+        func clearPrefix() {
+            state.hasPrefix = false
+            state.isSingleton = false
+            state.prefixParenBase = nil
+        }
+
+        func finishName() {
+            guard var declaration = state.pending, !declaration.nameFinished,
+                  let name = declaration.nameRange, !declaration.needsExtensionComponent else { return }
+            declaration.nameFinished = true
+            state.pending = declaration
+            items.append(KOutlineItem(kind: declaration.kind.isContainer ? .class : .method,
+                                      nameRange: name, level: state.level,
+                                      isSingleton: declaration.isSingleton))
+            show(declarationContext(declaration, parent: state.context), at: name.lowerBound)
+        }
+
+        func discardPending(at index: Int) {
+            state.pending = nil
+            show(state.context, at: index)
+        }
+
+        func wordText(_ range: Range<Int>) -> String? {
+            // skeleton の非ASCII文字によるキーワードへの誤一致を避ける。
+            guard range.count <= 20, let original = storage[range], Self.isASCII(original) else { return nil }
+            return String(decoding: bytes[range], as: UTF8.self)
+        }
+
+        func isHeaderContinuation(_ token: KStructureToken, _ range: Range<Int>, _ word: String?) -> Bool {
+            if let word, ["where", "async", "throws", "rethrows", "sending", "nonisolated"].contains(word) {
+                return true
+            }
+            if case .symbol = token {
+                switch bytes[range.lowerBound] {
+                case FC.leftBrace, FC.leftParen, FC.colon, FC.comma, FC.minus,
+                     FC.question, FC.exclamation, 0x3C, 0x3E, 0x26, FC.period: return true
+                default: break
+                }
+            }
+            return false
+        }
+
+        func tokenHandler(_ range: Range<Int>, _ token: KStructureToken) {
+            guard !skipDirective else { return }
+            let start = range.lowerBound
+            let byte = bytes[start]
+            if case .lineComment = token {
+                if let name = markNameRange(bytes: bytes, comment: range, line: lineRange) {
+                    items.append(KOutlineItem(kind: .heading, nameRange: name,
+                                              level: state.level + 1, isSingleton: false))
+                }
+                return
+            }
+            // 字句解析器が認識した通常コードだけがここに来る。
+            let needsWord = firstCode || declarationStart || state.pending != nil || token == .directive
+            let word: String? = needsWord && (token == .word || token == .directive) ? wordText(range) : nil
+            if firstCode, token == .directive,
+               let word, ["#if", "#elseif", "#else", "#endif", "#sourceLocation"].contains(word) {
+                skipDirective = true
+                return
+            }
+            let wasFirst = firstCode
+            firstCode = false
+
+            if var declaration = state.pending {
+                if declaration.nameFinished, wasFirst, state.atBase {
+                    // 本体のない protocol 要件などを次の独立した文へ持ち越さない。
+                    let startsNewDeclaration = token == .attribute
+                        || (word.map { _declarationModifiers.contains($0) ||
+                            ["class", "struct", "enum", "protocol", "actor", "extension", "func",
+                             "init", "deinit", "subscript", "var", "let", "typealias", "associatedtype"].contains($0) } ?? false)
+                    let continuation = isHeaderContinuation(token, range, word)
+                    if !continuation && (startsNewDeclaration || !declaration.continuesHeader) {
+                        discardPending(at: start)
+                    } else {
+                        declarationStart = false
+                        show(declarationContext(declaration, parent: state.context), at: start)
+                    }
+                } else if declaration.nameFinished, wasFirst {
+                    // 複数行の引数リストも同じ宣言のヘッダとして表示する。
+                    show(declarationContext(declaration, parent: state.context), at: start)
+                }
+                if state.pending != nil, !declaration.nameFinished {
+                    if declaration.kind == .container, declaration.nameRange == nil,
+                       wordText(declaration.keywordRange) == "class", let word,
+                       word == "func" || word == "var" || word == "subscript" || _declarationModifiers.contains(word) {
+                        // class func / class var の class は型宣言ではなく修飾子。
+                        state.pending = nil
+                        state.hasPrefix = true
+                        state.isSingleton = true
+                        declarationStart = true
+                    } else if declaration.nameRange == nil {
+                        if token == .word || token == .escapedWord {
+                            // 不完全な宣言の直後に別の宣言が来た場合は後者を優先する。
+                            if wasFirst, token == .word, let word,
+                               ["class", "struct", "enum", "protocol", "extension", "func",
+                                "init", "deinit", "subscript", "let", "var"].contains(word) {
+                                state.pending = nil
+                                declarationStart = wasFirst
+                            } else {
+                                declaration.nameRange = token == .escapedWord
+                                    ? (start + 1)..<(range.upperBound - 1) : range
+                                state.pending = declaration
+                                declarationStart = false
+                                return
+                            }
+                        } else if declaration.kind == .function, token == .symbol, isStructureOperator(byte) {
+                            declaration.nameRange = range
+                            declaration.operatorName = true
+                            state.pending = declaration
+                            declarationStart = false
+                            return
+                        } else {
+                            discardPending(at: start)
+                        }
+                    } else if let name = declaration.nameRange {
+                        if declaration.operatorName, token == .symbol, isStructureOperator(byte),
+                           name.upperBound == start {
+                            declaration.nameRange = name.lowerBound..<range.upperBound
+                            state.pending = declaration
+                            return
+                        }
+                        if declaration.kind == .extensionType {
+                            if declaration.needsExtensionComponent, token == .word {
+                                declaration.nameRange = name.lowerBound..<range.upperBound
+                                declaration.needsExtensionComponent = false
+                                state.pending = declaration
+                                return
+                            }
+                            if !declaration.needsExtensionComponent, token == .symbol, byte == FC.period,
+                               name.upperBound == start {
+                                declaration.needsExtensionComponent = true
+                                state.pending = declaration
+                                return
+                            }
+                            if declaration.needsExtensionComponent {
+                                declaration.needsExtensionComponent = false
+                                state.pending = declaration
+                            }
+                        }
+                        finishName()
+                    }
+                }
+            }
+
+            if token == .symbol {
+                switch byte {
+                case FC.leftBrace:
+                    // シグネチャ内のデフォルト引数クロージャは本体ではない。
+                    let body = state.atBase ? state.pending.flatMap { $0.nameFinished ? $0 : nil } : nil
+                    let suspended = state.atBase ? nil : state.pending
+                    state.braces.append(KBrace(context: state.context, level: state.level,
+                                                parenDepth: state.parenDepth, bracketDepth: state.bracketDepth,
+                                                suspendedDeclaration: suspended))
+                    if let body {
+                        state.context = declarationContext(body, parent: state.context)
+                        state.level += 1
+                    }
+                    state.pending = nil
+                    clearPrefix()
+                    declarationStart = true
+                    show(state.context, at: range.upperBound)
+                    return
+                case 0x7D: // }
+                    discardPending(at: start)
+                    if let brace = state.braces.popLast() {
+                        state.context = brace.context
+                        state.level = brace.level
+                        state.parenDepth = brace.parenDepth
+                        state.bracketDepth = brace.bracketDepth
+                        state.pending = brace.suspendedDeclaration
+                    } else {
+                        state.context = KContext()
+                        state.level = 0
+                        state.parenDepth = 0
+                        state.bracketDepth = 0
+                    }
+                    clearPrefix()
+                    declarationStart = state.atBase
+                    show(state.pending.flatMap { $0.nameFinished ? declarationContext($0, parent: state.context) : nil }
+                         ?? state.context, at: range.upperBound)
+                    return
+                case FC.leftParen:
+                    if declarationStart, state.hasPrefix { state.prefixParenBase = state.parenDepth }
+                    state.parenDepth += 1
+                    declarationStart = false
+                case FC.rightParen:
+                    state.parenDepth = max(state.braces.last?.parenDepth ?? 0, state.parenDepth - 1)
+                    if let base = state.prefixParenBase, state.parenDepth == base {
+                        state.prefixParenBase = nil
+                        declarationStart = state.atBase
+                    }
+                case FC.leftBracket:
+                    state.bracketDepth += 1
+                    declarationStart = false
+                case FC.rightBracket:
+                    state.bracketDepth = max(state.braces.last?.bracketDepth ?? 0, state.bracketDepth - 1)
+                case FC.semicolon:
+                    if state.atBase {
+                        discardPending(at: start)
+                        clearPrefix()
+                        declarationStart = true
+                        return
+                    }
+                default:
+                    if state.prefixParenBase == nil { declarationStart = false; clearPrefix() }
+                }
+                if var pending = state.pending, pending.nameFinished {
+                    pending.continuesHeader = [FC.comma, FC.colon, FC.minus, FC.equals, 0x26, 0x3C].contains(byte)
+                        || (byte == 0x3E && start > lineRange.lowerBound && bytes[start - 1] == FC.minus)
+                    state.pending = pending
+                }
+                return
+            }
+
+            if var pending = state.pending, pending.nameFinished {
+                pending.continuesHeader = word == "where"
+                state.pending = pending
+                declarationStart = false
+                return
+            }
+            guard declarationStart, state.atBase, state.prefixParenBase == nil else { return }
+            if token == .attribute {
+                state.hasPrefix = true
+                return
+            }
+            if let word, _declarationModifiers.contains(word) {
+                state.hasPrefix = true
+                if word == "static" { state.isSingleton = true }
+                return
+            }
+            let kind: KDeclarationKind?
+            switch word {
+            case "class", "struct", "enum", "protocol", "actor": kind = .container
+            case "extension": kind = .extensionType
+            case "func": kind = .function
+            case "init": kind = .initializer
+            case "deinit": kind = .deinitializer
+            case "subscript": kind = .subscriptDecl
+            default: kind = nil
+            }
+            if let kind {
+                let singleton = !kind.isContainer && state.isSingleton
+                state.pending = KPendingDeclaration(kind: kind, keywordRange: range, isSingleton: singleton)
+                if kind == .initializer || kind == .deinitializer || kind == .subscriptDecl {
+                    state.pending?.nameRange = range
+                    finishName()
+                }
+            }
+            clearPrefix()
+            declarationStart = false
+        }
+
+        let lexical = state.lexical
+        let endState = parseLine(bytes: bytes, lineRange: lineRange,
+                                 startState: lexical, isFirstLine: isFirstLine,
+                                 emitsStructure: true, structureEmit: tokenHandler, emit: nil)
+        state.lexical = endState
+        // 名前の直後で行が終わってもアウトラインに登録する。
+        if state.pending?.needsExtensionComponent == true { state.pending?.needsExtensionComponent = false }
+        finishName()
+        // 本体に入っていない宣言の表示は、次の行まで無条件には持ち越さない。
+        if lineRange.upperBound < bytes.count {
+            show(state.context, at: lineRange.upperBound + 1)
+        }
+    }
+
     // MARK: - 数値リテラル
 
     // 符号は演算子として扱う。小数点・指数部は成立する場合だけ取り込む。
@@ -412,6 +873,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
                            lineRange: Range<Int>,
                            startState: KEndState,
                            isFirstLine: Bool,
+                           emitsStructure: Bool = false,
+                           structureEmit: (Range<Int>, KStructureToken) -> Void = { _, _ in },
                            emit: ((Range<Int>, KFunctionalColor) -> Void)?) -> KEndState {
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
@@ -541,8 +1004,11 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
             case .interpolation, nil:
                 // 通常コードと補間式で共通の字句解析を行う。
+                // 構造解析では文字列補間を含むリテラル内部のトークンを除外する。
+                let outerCode = emitsStructure && state.isEmpty
                 if b == FC.slash, has(FC.slash, at: i + 1) {
                     i = end
+                    if outerCode { structureEmit(start..<i, .lineComment) }
                     paint(start..<i, role: .comment)
                     continue
                 }
@@ -567,6 +1033,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                             FC.colon, FC.semicolon].contains(bytes[i - 1])
                     if separated, let regexEnd = scanBareRegex(bytes: bytes, from: i, end: end) {
                         i = regexEnd
+                        if outerCode { structureEmit(start..<i, .literal) }
                         paint(start..<i, role: .string)
                         expectsExpression = false
                         continue
@@ -577,7 +1044,11 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 if b == FC.backtick {
                     i += 1
                     while i < end, bytes[i] != FC.backtick { i += 1 }
-                    if i < end { i += 1 }
+                    let closed = i < end
+                    if closed { i += 1 }
+                    if outerCode {
+                        structureEmit(start..<i, closed && i - start > 2 ? .escapedWord : .literal)
+                    }
                     paint(start..<i)
                     expectsExpression = false
                     continue
@@ -604,6 +1075,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                             i = scanExtendedRegex(bytes: bytes, from: bodyStart,
                                                   end: end, hashCount: hashCount) ?? end
                         }
+                        if outerCode { structureEmit(start..<i, .literal) }
                         paint(start..<i, role: .string)
                         expectsExpression = false
                         continue
@@ -614,6 +1086,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                         i = quoteIndex + quotes
                         state.append(.string(hashCount: hashCount, multiline: quotes == 3))
                         stringDepth += 1
+                        if outerCode { structureEmit(start..<i, .literal) }
                         paint(start..<i, role: .string)
                         continue
                     }
@@ -623,10 +1096,12 @@ final class KSyntaxParserSwift: KSyntaxParser {
                        bytes[quoteIndex].isIdentStartAZ_ {
                         i = quoteIndex + 1
                         while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                        if outerCode { structureEmit(start..<i, .directive) }
                         paint(start..<i, role: .tag)
                     } else {
                         // # の連続を再走査しない。
                         i = max(i + 1, quoteIndex)
+                        if outerCode { structureEmit(start..<i, .literal) }
                         paint(start..<i)
                     }
                     expectsExpression = false
@@ -638,6 +1113,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                    (b == FC.at ? bytes[i + 1].isIdentStartAZ_ : bytes[i + 1].isIdentPartAZ09_) {
                     i += 2
                     while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                    if outerCode { structureEmit(start..<i, b == FC.at ? .attribute : .literal) }
                     paint(start..<i, role: b == FC.at ? .keyword : .variable)
                     expectsExpression = false
                     continue
@@ -646,6 +1122,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 // 数値は識別子とは独立に走査する。符号・範囲演算子は通常色。
                 if b.isAsciiDigit {
                     i = scanNumber(bytes: bytes, from: i, end: end)
+                    if outerCode { structureEmit(start..<i, .literal) }
                     paint(start..<i, role: .number)
                     expectsExpression = false
                     continue
@@ -656,6 +1133,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                     i += 1
                     while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
                     let wordRange = start..<i
+                    if outerCode { structureEmit(wordRange, .word) }
                     // これらのキーワードの直後は式の開始を許す。
                     // ASCII の照合で、辞書の有無や着色の有無には依存しない。
                     expectsExpression = (2...6).contains(wordRange.count)
@@ -705,6 +1183,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                     }
                 }
                 i += 1
+                if outerCode, !isHorizontalSpace(b) { structureEmit(start..<i, .symbol) }
                 paint(start..<i)
             }
         }
