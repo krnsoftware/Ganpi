@@ -1,37 +1,48 @@
 # Ganpi
 
+[English](README.en.md)
+
 **For You. Not for Everyone.**<br>
 **No nags. No noise. Just text.**
 
-Ganpi is a macOS-native text editor built for one thing: making text do exactly what you intend.
+Ganpiは、テキストを意図した通りに編集することを目的として開発された、macOSユーザーのためのテキストエディタです。
 
-No wizards. No hand-holding. No “smart” guesses getting between you and the page. Ganpi keeps the UI quiet, the editing predictable, and the response immediate—so you stay in control and in flow.
+ウィザードはなく、過剰な操作支援も、先回りする「スマートな」機能もありません。シンプルな画面、予測可能な動作、軽快な応答によって、ユーザーが自らの意図に沿って編集作業に集中できる環境を提供します。
 
-Built in Swift with a custom editing core for precise control over text handling, behavior, and performance.
+GanpiはSwiftで記述されたmacOS専用のアプリケーションです。テキストの処理、編集時の挙動、パフォーマンスなどをより細かく制御するために、独自の編集・描画エンジンを実装しています。
 
-If you want an editor that puts editing first and everything else second, welcome.
+何よりもテキストの編集に特化したエディタをお探しなら、ぜひGanpiをお試しください。
 
 ![Ganpi main window](images/ganpi-main.png)
 
-## Overview
+**対応OS：** macOS 14.6以降  
+**Webサイト：** https://drycarbon.com/ganpi/index.html
 
-Ganpi is a keyboard-first, deeply customizable plain-text editor for macOS.
+## 概要
 
-Ganpi is designed around reconfigurable editing behavior. Key bindings are not just assignable—they are composable. You can bind arbitrary keystroke sequences to built-in actions, string insertion, file insertion, tag insertion, or external script execution, and combine them into a single workflow. The same action sequences can also be assigned to custom menu items with user-defined names and shortcuts.
+Ganpiは、キーボードによる操作を重視した、カスタマイズの自由度が非常に高いmacOS用のプレーンテキストエディタです。
 
-Ganpi also provides several distinctive editing features: **Grid Jump**, which moves the caret anywhere visible on screen with two keystrokes; **Yank Pop**, which lets you cycle backward through clipboard history; **Bracket Pair Selection**, which repeatedly selects the inside or outside of matching brackets; and **ExCommand**, which enables direct search, replace, and line extraction without opening the standard search panel.
+Ganpiの特徴の一つは、編集操作そのものを柔軟に構成できることです。キーアサインは単なる機能の割り当てにとどまりません。任意のキー入力シーケンスに対して、組み込みの編集操作、文字列の挿入、ファイルの挿入、タグの挿入、外部スクリプトの実行などを割り当て、それらを組み合わせて一連の処理として実行できます。また、同様の処理を、名前やショートカットを指定したユーザー定義のメニュー項目に割り当てることもできます。
 
-Alongside these, Ganpi includes the core capabilities expected of a modern plain-text editor: automatic detection of text encoding, line endings, and document type; unlimited undo/redo; syntax coloring and outline menus for supported languages; and word completion.
+キーアサインは、ベースとなる設定としてGanpi独自のもの、vi風、Emacs風の3種類から選択できます。また、入力モードと編集モードを切り替えることができ、Ganpi独自のキーアサインでは、編集モードに標準でvi風のキーアサインが実装されています。ユーザーはこれらの設定をベースとして、キーアサインの追加・変更を行うことができます。
 
-**Supported macOS:** 14.6 or later<br />
-**Web Site:** https://drycarbon.com/ganpi/index.html
+Ganpiには、以下のような特徴的な編集機能も備わっています。
 
-Ganpi is a macOS-only application written in Swift. It is structured as a Cocoa document-based application, but uses custom TextView and TextStorage components designed specifically for text editing.
+- **Grid Jump**：画面内の任意の位置に、2回のキー入力でカーソルを移動。
+- **Yank Pop**：クリップボードの履歴を順次遡って貼り付け。
+- **Bracket Pair Selection**：対応する括弧の内側・外側を順次選択。
+- **ExCommand**：通常の検索パネルを開くことなく、検索・置換・行の抽出を実行。
 
-## License
+これらに加え、文字コード・改行コード・文書タイプの自動判定、回数制限のないUndo/Redo、対応言語のシンタックスカラーリングとアウトラインメニュー、単語補完など、プレーンテキストエディタとしての基本的な機能も備えています。
 
-Released under the MIT License.
+Ganpi独自のキーアサインは、漢字Talk時代に作者が愛用していたYooEditをベースにしています。また、Ganpiの設計コンセプトは、かつて作者が公開していたKEdit for MacOSXを引き継いでいます。すべてを一から作り直しましたが、そのシンプルすぎる外観に懐かしさを覚える方もおられるかもしれません。
 
-This means you are free to use, modify, and redistribute the software under the terms of the license.
+GanpiはCocoaのdocument-based applicationとして構成されていますが、プレーンテキスト編集に特化した独自のTextViewおよびTextStorageを使用しています。
 
-Ganpi is an author-led personal project; the official version is not developed as a community-driven project.
+## ライセンス
+
+MITライセンスのもとで公開しています。
+
+ライセンスの条件に従い、自由に使用・改変・再配布することができます。
+
+Ganpiは作者自身が主導する個人開発プロジェクトであり、公式版についてはコミュニティ主導の開発形態を採っていません。
