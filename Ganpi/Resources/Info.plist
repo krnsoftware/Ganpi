@@ -138,10 +138,6 @@
       <string>mts</string>
       <string>cts</string>
     </array>
-    <key>LSItemContentTypes</key>
-    <array>
-        <string>com.netscape.javascript-source</string>
-    </array>
     <key>CFBundleTypeName</key>
     <string>TypeScript/JavaScript</string>
     <key>CFBundleTypeRole</key>
