@@ -127,6 +127,24 @@ final class KViewController: NSViewController, NSUserInterfaceValidations, NSSpl
     }
     
 
+    @IBAction func toggleInvisibleCharacter(_ sender: Any?) {
+        guard let activeTextView = activeTextView() else { log("activeTextView is nil.",from:self); return }
+        guard let menuItem = sender as? NSMenuItem, let scalar = UnicodeScalar(menuItem.tag) else { return }
+
+        let character = Character(String(scalar))
+        var visibleCharacters = activeTextView.visibleInvisibleCharacters
+        if visibleCharacters.contains(character) {
+            visibleCharacters.remove(character)
+        } else {
+            visibleCharacters.insert(character)
+        }
+
+        activeTextView.visibleInvisibleCharacters = visibleCharacters
+        if !syncOptions { return }
+        textViews.forEach { if $0 !== activeTextView { $0.visibleInvisibleCharacters = visibleCharacters } }
+    }
+
+
     @IBAction func toggleSyncOptions(_ sender: Any?) { syncOptions.toggle() }
     
     // Edit mode
@@ -281,6 +299,10 @@ final class KViewController: NSViewController, NSUserInterfaceValidations, NSSpl
             return true
         case #selector(toggleShowInvisibleCharacters(_:)):
             (item as? NSMenuItem)?.state = textView.showInvisibleCharacters ? .on : .off
+            return true
+        case #selector(toggleInvisibleCharacter(_:)):
+            guard let menuItem = item as? NSMenuItem, let scalar = UnicodeScalar(menuItem.tag) else { return false }
+            menuItem.state = textView.visibleInvisibleCharacters.contains(Character(String(scalar))) ? .on : .off
             return true
         case #selector(toggleAutoIndent(_:)):
             (item as? NSMenuItem)?.state = textView.autoIndent ? .on : .off

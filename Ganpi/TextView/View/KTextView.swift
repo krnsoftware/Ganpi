@@ -257,6 +257,14 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     }
     
     
+    // 表示する機能文字の種類。個別設定は一括表示のオンオフとは独立して保持する。
+    var visibleInvisibleCharacters: Set<Character> = ["\n", "\t", " ", "\u{3000}"] {
+        didSet {
+            if oldValue != visibleInvisibleCharacters { needsDisplay = true }
+        }
+    }
+
+
     var containerView: KTextViewContainerView? {
         get { _containerView }
         set { _containerView = newValue}
@@ -360,6 +368,15 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         
         _wordWrap = prefs.bool(.parserWordWrap, lang: lang)
         _showInvisibleCharacters = prefs.bool(.parserShowInvisibles, lang: lang)
+        let invisibleSettings: [(Character, KPrefKey)] = [
+            ("\n", .parserShowInvisiblesNewline),
+            ("\t", .parserShowInvisiblesTab),
+            (" ", .parserShowInvisiblesSpace),
+            ("\u{3000}", .parserShowInvisiblesFullwidthSpace)
+        ]
+        visibleInvisibleCharacters = Set(invisibleSettings.compactMap {
+            prefs.bool($0.1, lang: lang) ? $0.0 : nil
+        })
         _editMode = prefs.editMode()
         _showLineNumbers = prefs.bool(.documentShowLineNumber, lang: lang)
         
@@ -2216,6 +2233,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         autoIndent = textView.autoIndent
         wordWrap = textView.wordWrap
         showInvisibleCharacters = textView.showInvisibleCharacters
+        visibleInvisibleCharacters = textView.visibleInvisibleCharacters
         showLineNumbers = textView.showLineNumbers
         editMode = textView.editMode
         

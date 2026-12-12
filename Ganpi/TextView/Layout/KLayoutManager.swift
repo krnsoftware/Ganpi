@@ -157,6 +157,13 @@ final class KLayoutManager: KLayoutManagerReadable {
     }
     
     
+    // 現在のTextViewで表示対象の機能文字に限り、代替文字のCTLineを返す。
+    func invisibleCharacterLine(for character: Character) -> CTLine? {
+        guard _textView?.visibleInvisibleCharacters.contains(character) == true else { return nil }
+        return _textStorageRef.invisibleCharacters?.ctLine(for: character)
+    }
+
+
     // MARK: - Init
 
     init(textStorageRef: KTextStorageProtocol) {

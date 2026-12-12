@@ -147,7 +147,7 @@ class KLine: CustomStringConvertible {
                     return
                 }
 
-                if let placeholderLine = textStorageRef.invisibleCharacters?.ctLine(for: char) {
+                if let placeholderLine = layoutManager.invisibleCharacterLine(for: char) {
                     let x0 = _cachedOffsets[index]
                     let x1 = (index + 1 < _cachedOffsets.count)
                         ? _cachedOffsets[index + 1] : x0
@@ -173,7 +173,7 @@ class KLine: CustomStringConvertible {
             // 改行文字を表示。
             if range.upperBound < textStorageRef.count,
                textStorageRef[range.upperBound] == newlineChar {
-                if let newlineLine = textStorageRef.invisibleCharacters?.ctLine(for: newlineChar) {
+                if let newlineLine = layoutManager.invisibleCharacterLine(for: newlineChar) {
                     context.textPosition = CGPoint(
                         x: point.x + _cachedOffsets.last! + wordWrapOffset,
                         y: lineOriginY
@@ -403,7 +403,7 @@ final class KFakeLine : KLine {
             for ch in s {
                 if i >= maxIndex { break }
 
-                if let placeholderLine = textStorageRef.invisibleCharacters?.ctLine(for: ch) {
+                if let placeholderLine = layoutManager.invisibleCharacterLine(for: ch) {
                     let x0 = _cachedOffsets[i]
                     let x1 = _cachedOffsets[i + 1]
                     let advance = max(x1 - x0, 0)

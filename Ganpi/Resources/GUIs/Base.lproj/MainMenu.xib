@@ -795,6 +795,37 @@ CQ
                                     <action selector="toggleShowInvisibleCharacters:" target="-1" id="u2m-Va-X0a"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Invisible Character Options" id="ICo-Op-P00">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <menu key="submenu" title="Invisible Character Options" id="ICo-Op-M00">
+                                    <items>
+                                        <menuItem title="Line Breaks" tag="10" id="ICo-It-M01">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="toggleInvisibleCharacter:" target="-1" id="ICo-Ac-M01"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Tabs" tag="9" id="ICo-It-M02">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="toggleInvisibleCharacter:" target="-1" id="ICo-Ac-M02"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Spaces" tag="32" id="ICo-It-M03">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="toggleInvisibleCharacter:" target="-1" id="ICo-Ac-M03"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Fullwidth Spaces" tag="12288" id="ICo-It-M04">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <connections>
+                                                <action selector="toggleInvisibleCharacter:" target="-1" id="ICo-Ac-M04"/>
+                                            </connections>
+                                        </menuItem>
+                                    </items>
+                                </menu>
+                            </menuItem>
                             <menuItem title="Show Line Number" id="ZRQ-IC-eWg">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>

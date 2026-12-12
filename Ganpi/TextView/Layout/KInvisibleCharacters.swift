@@ -41,28 +41,23 @@ final class KInvisibleCharacters {
             return trimmed.isEmpty ? nil : trimmed
         }
         
-        // 不可視文字が表示されるべきか否か返す。
-        func show(_ key: KPrefKey) -> Bool {
-            return prefs.bool(key, lang: _syntaxType)
-        }
-        
         // space
-        if show(.parserShowInvisiblesSpace), let glyph = normalizedGlyph(key: .parserInvisiblesGlyphSpace) {
+        if let glyph = normalizedGlyph(key: .parserInvisiblesGlyphSpace) {
             _dictionary["\u{0020}"] = glyph
         }
         
         // tab
-        if show(.parserShowInvisiblesTab), let glyph = normalizedGlyph(key: .parserInvisiblesGlyphTab) {
+        if let glyph = normalizedGlyph(key: .parserInvisiblesGlyphTab) {
             _dictionary["\u{0009}"] = glyph
         }
         
         // new line
-        if show(.parserShowInvisiblesNewline), let glyph = normalizedGlyph(key: .parserInvisiblesGlyphNewline) {
+        if let glyph = normalizedGlyph(key: .parserInvisiblesGlyphNewline) {
             _dictionary["\u{000A}"] = glyph
         }
         
         // full-width space
-        if show(.parserShowInvisiblesFullwidthSpace), let glyph = normalizedGlyph(key: .parserInvisiblesGlyphFullwidthSpace) {
+        if let glyph = normalizedGlyph(key: .parserInvisiblesGlyphFullwidthSpace) {
             _dictionary["\u{3000}"] = glyph
         }
     }
