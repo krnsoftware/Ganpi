@@ -334,10 +334,47 @@
     <key>NSDocumentClass</key>
     <string>$(PRODUCT_MODULE_NAME).Document</string>
   </dict>
+
+  <!-- 15) Go -->
+  <dict>
+    <key>CFBundleTypeName</key>
+    <string>Go Source</string>
+    <key>CFBundleTypeRole</key>
+    <string>Editor</string>
+    <key>LSHandlerRank</key>
+    <string>Alternate</string>
+    <key>CFBundleTypeExtensions</key>
+    <array>
+      <string>go</string>
+    </array>
+    <key>LSItemContentTypes</key>
+    <array>
+      <string>com.drycarbon.ganpi.go-source</string>
+    </array>
+    <key>NSDocumentClass</key>
+    <string>$(PRODUCT_MODULE_NAME).Document</string>
+  </dict>
   </array>
   
   <key>UTExportedTypeDeclarations</key>
   <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.drycarbon.ganpi.go-source</string>
+      <key>UTTypeDescription</key>
+      <string>Go Source</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.source-code</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>go</string>
+        </array>
+      </dict>
+    </dict>
     <dict>
       <key>UTTypeIdentifier</key>
       <string>com.drycarbon.ganpi.ini</string>

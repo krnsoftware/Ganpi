@@ -47,6 +47,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
     case cisco  = "com.ganpi.cisco-ios-config"
     case log    = "com.ganpi.log"
     case swift = "public.swift-source"
+    case go = "com.drycarbon.ganpi.go-source"
 
 
     // extensions for every type.
@@ -67,6 +68,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .cisco: return []
         case .log: return []
         case .swift: return ["swift"]
+        case .go: return ["go"]
         }
     }
 
@@ -98,6 +100,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .cisco: return "Cisco"
         case .log: return "Log"
         case .swift: return "Swift"
+        case .go: return "Go"
         }
     }
 
@@ -144,6 +147,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
             .cisco  : "cisco",
             .log    : "log",
             .swift : "swift",
+            .go    : "go",
         ]
         // 設定名 → enum
         static let reverse: [String : KSyntaxType] = {
@@ -171,6 +175,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .cisco: return KSyntaxParserCisco(storage: storage)
         case .log:  return KSyntaxParserLog(storage: storage)
         case .swift: return KSyntaxParserSwift(storage: storage)
+        case .go: return KSyntaxParserGo(storage: storage)
         }
     }
 
