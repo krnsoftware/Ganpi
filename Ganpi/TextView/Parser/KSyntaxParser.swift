@@ -48,6 +48,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
     case log    = "com.ganpi.log"
     case swift = "public.swift-source"
     case go = "com.drycarbon.ganpi.go-source"
+    case c = "public.c-source"
 
 
     // extensions for every type.
@@ -69,6 +70,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .log: return []
         case .swift: return ["swift"]
         case .go: return ["go"]
+        case .c: return ["c", "h"]
         }
     }
 
@@ -101,6 +103,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .log: return "Log"
         case .swift: return "Swift"
         case .go: return "Go"
+        case .c: return "C"
         }
     }
 
@@ -148,6 +151,7 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
             .log    : "log",
             .swift : "swift",
             .go    : "go",
+            .c     : "c",
         ]
         // 設定名 → enum
         static let reverse: [String : KSyntaxType] = {
@@ -176,12 +180,14 @@ enum KSyntaxType: String, CaseIterable, CustomStringConvertible {
         case .log:  return KSyntaxParserLog(storage: storage)
         case .swift: return KSyntaxParserSwift(storage: storage)
         case .go: return KSyntaxParserGo(storage: storage)
+        case .c: return KSyntaxParserC(storage: storage)
         }
     }
 
     static func detect(fromTypeName typeName: String?, orExtension ext: String?, content: String) -> Self {
         // 1) typeName が UTI として一致するか
         // .plain はここでは確定しない
+        if typeName == "public.c-header" { return .c }
         if let type = typeName, let knownType = KSyntaxType(rawValue: type), knownType != .plain {
             return knownType
         }

@@ -350,6 +350,28 @@
     <key>NSDocumentClass</key>
     <string>$(PRODUCT_MODULE_NAME).Document</string>
   </dict>
+
+  <!-- 16) C -->
+  <dict>
+    <key>CFBundleTypeName</key>
+    <string>C Source / Header</string>
+    <key>CFBundleTypeRole</key>
+    <string>Editor</string>
+    <key>LSHandlerRank</key>
+    <string>Alternate</string>
+    <key>CFBundleTypeExtensions</key>
+    <array>
+      <string>c</string>
+      <string>h</string>
+    </array>
+    <key>LSItemContentTypes</key>
+    <array>
+      <string>public.c-source</string>
+      <string>public.c-header</string>
+    </array>
+    <key>NSDocumentClass</key>
+    <string>$(PRODUCT_MODULE_NAME).Document</string>
+  </dict>
   </array>
   
   <key>UTExportedTypeDeclarations</key>
