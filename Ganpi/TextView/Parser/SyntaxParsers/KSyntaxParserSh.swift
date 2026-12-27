@@ -14,13 +14,17 @@ final class KSyntaxParserSh: KSyntaxParser {
     
     // MARK: - Properties
 
-    private let _tokenCase = Array("case".utf8)
-    private let _tokenIn = Array("in".utf8)
+    private let _tokenCase = "case"
+    private let _tokenIn = "in"
+    private let _identifierBytes = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
+    private let _spaceBytes = [FC.space, FC.tab]
+    private lazy var _keywordTexts = keywords.map { String(decoding: $0, as: UTF8.self) }
 
     // MARK: - Types
 
     private struct KHeredocEntry: Equatable {
         let label: [UInt8]
+        let length: Int
         let allowLeadingTabs: Bool   // <<- の場合 true（行頭TABを許容）
     }
 
@@ -127,57 +131,23 @@ final class KSyntaxParserSh: KSyntaxParser {
     }
     
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let n = skeleton.count
+        let n = storage.count
+        guard index >= 0, index <= n, n > 0 else { return nil }
 
-        if index < 0 || index > n { return nil }
-        if n == 0 { return nil }
-
-        // 1) カーソル位置（index）または直前（index-1）が「単語に触れている」か判定
         var p: Int? = nil
-
-        if index < n {
-            let b = skeleton[index]
-            if b.isIdentPartAZ09_ {
-                p = index
-            }
-        }
-
-        if p == nil, index > 0 {
-            let b = skeleton[index - 1]
-            if b.isIdentPartAZ09_ {
-                p = index - 1
-            }
-        }
-
+        if index < n, isIdentifierPart(at: index) { p = index }
+        if p == nil, index > 0, isIdentifierPart(at: index - 1) { p = index - 1 }
         guard let pos = p else { return nil }
 
-        // 2) 左へ伸ばす
-        var left = pos
-        while left > 0 {
-            let b = skeleton[left - 1]
-            if !b.isIdentPartAZ09_ { break }
-            left -= 1
-        }
-
-        // 先頭は [A-Za-z_] 必須（数字開始は単語と見なさない）
-        if !skeleton[left].isIdentStartAZ_ { return nil }
-
-        // 3) 右へ伸ばす
-        var right = pos + 1
-        while right < n {
-            let b = skeleton[right]
-            if !b.isIdentPartAZ09_ { break }
-            right += 1
-        }
-
+        let left = storage.skip(in: 0..<pos, allowed: _identifierBytes,
+                                includeNonASCII: true, direction: .backward)?.lowerBound ?? pos
+        guard isIdentifierStart(at: left) else { return nil }
+        let right = skipIdentifier(from: pos + 1, to: n)
         return left..<right
     }
     
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {     // range is ignored for now.
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return [] }
 
         // endState を参照するため、全文を一度 up-to-date にしておく
@@ -185,49 +155,28 @@ final class KSyntaxParserSh: KSyntaxParser {
 
         let newlineIndices = storage.newlineIndices
 
-        let functionBytes = Array("function".utf8)
+        let functionToken = "function"
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(128)
 
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func skipSpaces(_ i: inout Int, _ end: Int) {
-            while i < end && isSpaceOrTab(bytes[i]) { i += 1 }
-        }
-
-        func matchBytes(_ target: [UInt8], at index: Int, end: Int) -> Bool {
-            let m = target.count
-            if index + m > end { return false }
-            var k = 0
-            while k < m {
-                if bytes[index + k] != target[k] { return false }
-                k += 1
-            }
-            return true
-        }
-
         func isKeywordBoundary(_ index: Int, end: Int) -> Bool {
             if index >= end { return true }
-            return isSpaceOrTab(bytes[index])
+            return isSpaceOrTab(storage.ascii(at: index))
         }
 
         func parseIdentName(start: Int, end: Int) -> Range<Int>? {
-            var i = start
-            if i >= end { return nil }
-            if !bytes[i].isIdentStartAZ_ { return nil }
-            i += 1
-            while i < end && bytes[i].isIdentPartAZ09_ { i += 1 }
-            return start..<i
+            guard start < end, isIdentifierStart(at: start) else { return nil }
+            return start..<skipIdentifier(from: start + 1, to: end)
         }
 
         func matchParenPair(_ i: inout Int, _ end: Int) -> Bool {
             // allow: "()" or "(   )" or " ( ) " etc
             skipSpaces(&i, end)
-            if i >= end || bytes[i] != FC.leftParen { return false }
+            if i >= end || storage.ascii(at: i) != FC.leftParen { return false }
             i += 1
             skipSpaces(&i, end)
-            if i >= end || bytes[i] != FC.rightParen { return false }
+            if i >= end || storage.ascii(at: i) != FC.rightParen { return false }
             i += 1
             return true
         }
@@ -235,7 +184,7 @@ final class KSyntaxParserSh: KSyntaxParser {
         func hasBraceHereOrNextLine(after index0: Int, lineIndex: Int, lineEnd: Int) -> Bool {
             var i = index0
             skipSpaces(&i, lineEnd)
-            if i < lineEnd && bytes[i] == FC.leftBrace { return true }
+            if i < lineEnd && storage.ascii(at: i) == FC.leftBrace { return true }
             if i < lineEnd { return false } // other tokens exist on same line
 
             // next line: "{" alone (allow spaces + optional trailing comment)
@@ -248,12 +197,12 @@ final class KSyntaxParserSh: KSyntaxParser {
 
             var p = nextStart
             skipSpaces(&p, nextEnd)
-            if p >= nextEnd || bytes[p] != FC.leftBrace { return false }
+            if p >= nextEnd || storage.ascii(at: p) != FC.leftBrace { return false }
             p += 1
             skipSpaces(&p, nextEnd)
             if p >= nextEnd { return true }
             // allow "{   # comment"
-            if bytes[p] == FC.numeric { return true }   // '#' is FC.numeric
+            if storage.ascii(at: p) == FC.numeric { return true }   // '#' is FC.numeric
             return false
         }
 
@@ -272,13 +221,13 @@ final class KSyntaxParserSh: KSyntaxParser {
             if i >= lineEnd { continue }
 
             // comment line
-            if bytes[i] == FC.numeric { continue } // '#'
+            if storage.ascii(at: i) == FC.numeric { continue } // '#'
 
             // ---- pattern A: function NAME [()] [{ or nextline {] ----
-            if matchBytes(functionBytes, at: i, end: lineEnd),
-               isKeywordBoundary(i + functionBytes.count, end: lineEnd) {
+            if matchesToken(functionToken, at: i, end: lineEnd),
+               isKeywordBoundary(i + functionToken.count, end: lineEnd) {
 
-                i += functionBytes.count
+                i += functionToken.count
                 skipSpaces(&i, lineEnd)
 
                 guard let nameRange = parseIdentName(start: i, end: lineEnd) else { continue }
@@ -303,6 +252,82 @@ final class KSyntaxParserSh: KSyntaxParser {
         }
 
         return items
+    }
+
+    // MARK: - Scanning utilities
+
+    private func isSpaceOrTab(_ byte: UInt8?) -> Bool {
+        return byte == FC.space || byte == FC.tab
+    }
+
+    private func isNonASCII(at index: Int) -> Bool {
+        guard index >= 0, index < storage.count else { return false }
+        return storage.skip(in: index..<(index + 1), allowed: [],
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func isIdentifierStart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentStartAZ_ }
+        return isNonASCII(at: index)
+    }
+
+    private func isIdentifierPart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentPartAZ09_ }
+        return isNonASCII(at: index)
+    }
+
+    private func skipIdentifier(from start: Int, to end: Int) -> Int {
+        return storage.skip(in: start..<end, allowed: _identifierBytes,
+                            includeNonASCII: true, direction: .forward)?.upperBound ?? start
+    }
+
+    private func skipSpaces(_ index: inout Int, _ end: Int) {
+        index = storage.skip(in: index..<end, allowed: _spaceBytes,
+                             includeNonASCII: false, direction: .forward)?.upperBound ?? index
+    }
+
+    private func matchesToken(_ token: String, at index: Int, end: Int) -> Bool {
+        guard index >= 0, index + token.count <= end else { return false }
+        return storage.compare(index..<(index + token.count), with: token) == 0
+    }
+
+    private func matchesKeyword(in range: Range<Int>) -> Bool {
+        let catalog = _keywordTexts
+        var lo = 0
+        var hi = catalog.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let cmp = storage.compare(range, with: catalog[mid]) else { return false }
+            if cmp == 0 { return true }
+            if cmp < 0 { hi = mid } else { lo = mid + 1 }
+        }
+        return false
+    }
+
+    // 既存の単行quoteスキップと同じくLFで停止する。
+    private func quotedEnd(quote: UInt8, in range: Range<Int>, escape: UInt8?) -> Int? {
+        guard !range.isEmpty, storage.ascii(at: range.lowerBound) == quote,
+              let hit = storage.scan(in: (range.lowerBound + 1)..<range.upperBound,
+                                     targets: [quote, FC.lf], escape: escape),
+              hit.ascii == quote else { return nil }
+        return hit.index + 1
+    }
+
+    // case pattern を最初のクォート外の ')' までスキップする。
+    private func casePatternEndIndex(from start: Int, to end: Int) -> Int? {
+        var i = start
+        while i < end, let hit = storage.scan(in: i..<end,
+                                             targets: [FC.numeric, FC.singleQuote, FC.doubleQuote, FC.rightParen],
+                                             escape: FC.backSlash) {
+            if hit.ascii == FC.numeric { return nil }
+            if hit.ascii == FC.rightParen { return hit.index + 1 }
+
+            let quote = hit.ascii
+            guard let close = storage.scan(in: (hit.index + 1)..<end, targets: [quote],
+                                           escape: quote == FC.singleQuote ? nil : FC.backSlash)?.index else { return nil }
+            i = close + 1
+        }
+        return nil
     }
 
     // MARK: - Scanning
@@ -401,71 +426,13 @@ final class KSyntaxParserSh: KSyntaxParser {
                                            startInDoubleQuote: Bool,
                                            startInCommandSubstitution: (depth: Int, quote: KCommandQuoteState)?,
                                            startInCasePattern: Bool) -> KEndState {
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
 
         var i = lineRange.lowerBound
 
         // case pattern 継続中：pattern は最初の ')' まで（esac まで維持しない）
         if startInCasePattern {
-            var inSingleQuote = false
-            var inDoubleQuote = false
-            var doubleEscaped = false
-
-            var j = i
-            while j < end {
-                let b = skeleton[j]
-
-                // comment（クォート外）
-                if !inSingleQuote, !inDoubleQuote, b == FC.numeric {
-                    break
-                }
-
-                if inSingleQuote {
-                    if b == FC.singleQuote { inSingleQuote = false }
-                    j += 1
-                    continue
-                }
-
-                if inDoubleQuote {
-                    if doubleEscaped {
-                        doubleEscaped = false
-                        j += 1
-                        continue
-                    }
-                    if b == FC.backSlash {
-                        doubleEscaped = true
-                        j += 1
-                        continue
-                    }
-                    if b == FC.doubleQuote {
-                        inDoubleQuote = false
-                        j += 1
-                        continue
-                    }
-                    j += 1
-                    continue
-                }
-
-                // クォート開始
-                if b == FC.singleQuote { inSingleQuote = true; j += 1; continue }
-                if b == FC.doubleQuote { inDoubleQuote = true; j += 1; continue }
-
-                // エスケープ（クォート外）
-                if b == FC.backSlash {
-                    j = min(j + 2, end)
-                    continue
-                }
-
-                // pattern 終端
-                if b == FC.rightParen {
-                    return .neutral
-                }
-
-                j += 1
-            }
-
-            return .inCasePattern
+            return casePatternEndIndex(from: i, to: end) == nil ? .inCasePattern : .neutral
         }
 
         // $(...) 継続（行全体が command substitution の途中として扱う）
@@ -480,12 +447,10 @@ final class KSyntaxParserSh: KSyntaxParser {
 
         // 行頭がすでに quote 継続なら、この行で閉じを探す
         if startInSingleQuote {
-            switch skeleton.scan(in: i..<end, targets: [FC.singleQuote], escape: FC.backSlash) {
-            case .notFound:
+            guard let close = storage.scan(in: i..<end, targets: [FC.singleQuote], escape: FC.backSlash)?.index else {
                 return .inSingleQuote
-            case .hit(let index, _):
-                i = index + 1
             }
+            i = close + 1
         } else if startInDoubleQuote {
             if let next = findClosingDoubleQuoteInContinuation(startIndex: i, end: end) {
                 i = next
@@ -498,53 +463,27 @@ final class KSyntaxParserSh: KSyntaxParser {
         var sawInAfterCase = false
         var sawRightParenAfterIn = false
 
-        // case ... in を検出する（クォート・コメントを雑にでも避ける）
-        var inSingleQuote = false
-        var inDoubleQuote = false
-        var doubleEscaped = false
-
+        // case ... in を検出する（クォート・コメントを避ける）
         var j = i
         while j < end {
-            let b = skeleton[j]
+            let b = storage.ascii(at: j)
+            if b == FC.numeric { break }
 
-            // comment（クォート外）
-            if !inSingleQuote, !inDoubleQuote, b == FC.numeric {
-                break
-            }
-
-            if inSingleQuote {
-                if b == FC.singleQuote { inSingleQuote = false }
-                j += 1
+            // この走査では single quote 内はescape無し、double quote 内はescape有り。
+            if let quote = b, quote == FC.singleQuote || quote == FC.doubleQuote {
+                guard let close = storage.scan(in: (j + 1)..<end, targets: [quote],
+                                               escape: quote == FC.singleQuote ? nil : FC.backSlash)?.index else { break }
+                j = close + 1
                 continue
             }
 
-            if inDoubleQuote {
-                if doubleEscaped {
-                    doubleEscaped = false
-                    j += 1
-                    continue
-                }
-                if b == FC.backSlash {
-                    doubleEscaped = true
-                    j += 1
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    inDoubleQuote = false
-                    j += 1
-                    continue
-                }
-                j += 1
-                continue
-            }
-
-            // クォート開始
-            if b == FC.singleQuote { inSingleQuote = true; j += 1; continue }
-            if b == FC.doubleQuote { inDoubleQuote = true; j += 1; continue }
-
-            // エスケープ（クォート外）
             if b == FC.backSlash {
                 j = min(j + 2, end)
+                continue
+            }
+
+            if isSpaceOrTab(b) {
+                skipSpaces(&j, end)
                 continue
             }
 
@@ -556,13 +495,12 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // 識別子
-            if b.isIdentStartAZ_ {
-                var k = j + 1
-                while k < end, skeleton[k].isIdentPartAZ09_ { k += 1 }
+            if b?.isIdentStartAZ_ ?? isNonASCII(at: j) {
+                let k = skipIdentifier(from: j + 1, to: end)
 
                 // "case"
                 if (k - j) == _tokenCase.count,
-                   skeleton.compare(word: _tokenCase, in: j..<k) == 0 {
+                   storage.compare(j..<k, with: _tokenCase) == 0 {
                     sawCase = true
                     j = k
                     continue
@@ -570,7 +508,7 @@ final class KSyntaxParserSh: KSyntaxParser {
 
                 // "in"（case の後だけ）
                 if sawCase, (k - j) == _tokenIn.count,
-                   skeleton.compare(word: _tokenIn, in: j..<k) == 0 {
+                   storage.compare(j..<k, with: _tokenIn) == 0 {
                     sawInAfterCase = true
                     j = k
                     continue
@@ -600,8 +538,7 @@ final class KSyntaxParserSh: KSyntaxParser {
                            collectSpans: Bool,
                            spans: inout [KAttributedSpan]) -> KEndState {
 
-        let skeleton = storage.skeletonString
-        let end = min(lineRange.upperBound, skeleton.count)
+        let end = min(lineRange.upperBound, storage.count)
         var i = max(lineRange.lowerBound, 0)
 
         var pendingHeredocs: [KHeredocEntry] = []
@@ -650,81 +587,16 @@ final class KSyntaxParserSh: KSyntaxParser {
         // case pattern 中：パターン部は解析しない。
         // pattern は最初の ')' まで。')' を踏んだら以降を通常解析に戻す。
         if startState == .inCasePattern {
-
             let startIndex = i
-
-            var inSingleQuote = false
-            var inDoubleQuote = false
-            var doubleEscaped = false
-
-            var j = i
-            while j < end {
-                let b = skeleton[j]
-
-                // comment（クォート外）
-                if !inSingleQuote, !inDoubleQuote, b == FC.numeric {
-                    break
-                }
-
-                if inSingleQuote {
-                    if b == FC.singleQuote { inSingleQuote = false }
-                    j += 1
-                    continue
-                }
-
-                if inDoubleQuote {
-                    if doubleEscaped {
-                        doubleEscaped = false
-                        j += 1
-                        continue
-                    }
-                    if b == FC.backSlash {
-                        doubleEscaped = true
-                        j += 1
-                        continue
-                    }
-                    if b == FC.doubleQuote {
-                        inDoubleQuote = false
-                        j += 1
-                        continue
-                    }
-                    j += 1
-                    continue
-                }
-
-                // クォート開始
-                if b == FC.singleQuote { inSingleQuote = true; j += 1; continue }
-                if b == FC.doubleQuote { inDoubleQuote = true; j += 1; continue }
-
-                // エスケープ（クォート外）
-                if b == FC.backSlash {
-                    j = min(j + 2, end)
-                    continue
-                }
-
-                // pattern 終端
-                if b == FC.rightParen {
-                    // ')' までを base で正規化して、以降は通常解析へ
-                    addSpan(startIndex..<(j + 1), .base)
-                    i = j + 1
-                    break
-                }
-
-                j += 1
-            }
-
-            // ')' が見つからなかった（またはコメントで打ち切り）→行末まで base で正規化して pattern 継続
-            if i == startIndex {
+            guard let next = casePatternEndIndex(from: i, to: end) else {
                 addSpan(startIndex..<end, .base)
                 return .inCasePattern
             }
-
-            // ')' が行末だった場合はこの行で終わり
-            if i >= end {
-                return .neutral
-            }
+            addSpan(startIndex..<next, .base)
+            i = next
+            if i >= end { return .neutral }
         }
-        
+
         // $(...) 継続：parse 側は中身を深追いしないが、quote 継続は反映する
         if case .inCommandSubstitution(let depth, let quote) = startState {
             // sed " ... のように $(...) 内で quote が継続している場合は string 扱いにする
@@ -744,14 +616,12 @@ final class KSyntaxParserSh: KSyntaxParser {
 
         // quote 継続：まず閉じまでを string として塗る
         if startState == .inSingleQuote {
-            switch skeleton.scan(in: i..<end, targets: [FC.singleQuote], escape: FC.backSlash) {
-            case .notFound:
+            guard let close = storage.scan(in: i..<end, targets: [FC.singleQuote], escape: FC.backSlash)?.index else {
                 addSpan(i..<end, .string)
                 return .inSingleQuote
-            case .hit(let index, _):
-                addSpan(i..<(index + 1), .string)
-                i = index + 1
             }
+            addSpan(i..<(close + 1), .string)
+            i = close + 1
         } else if startState == .inDoubleQuote {
             if let next = findClosingDoubleQuoteInContinuation(startIndex: i, end: end) {
                 addSpan(i..<next, .string)
@@ -764,7 +634,12 @@ final class KSyntaxParserSh: KSyntaxParser {
 
         // 残り走査
         while i < end {
-            let b = skeleton[i]
+            let b = storage.ascii(at: i)
+
+            if isSpaceOrTab(b) {
+                skipSpaces(&i, end)
+                continue
+            }
 
             // comment（クォート外）
             if b == FC.numeric {
@@ -773,10 +648,10 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // $() / $(( ))：中身は走査しない（中の " に引っ張られない）
-            if b == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftParen {
+            if b == FC.dollar, (i + 1) < end, storage.ascii(at: i + 1) == FC.leftParen {
 
                 // 1) $((...)) を優先（算術展開）
-                if (i + 2) < end, skeleton[i + 2] == FC.leftParen {
+                if (i + 2) < end, storage.ascii(at: i + 2) == FC.leftParen {
                     if let nextIndex = skipArithmeticExpansionInLineSh(startingAtDollar: i, end: end) {
                         addSpan(i..<nextIndex, .variable)
                         i = nextIndex
@@ -805,29 +680,27 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
             
             // $'...'（ANSI-C quoting）を文字列として扱う
-            if b == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: FC.singleQuote, in: (i + 1)..<end, escape: FC.backSlash) {
-                case .found(let next):
-                    addSpan(i..<next, .string)   // $'...' 全体
-                    i = next
-                    continue
-                case .stopped(_), .notFound:
+            if b == FC.dollar, (i + 1) < end, storage.ascii(at: i + 1) == FC.singleQuote {
+                guard let next = quotedEnd(quote: FC.singleQuote, in: (i + 1)..<end,
+                                           escape: FC.backSlash) else {
                     addSpan(i..<end, .string)
                     return .neutral
                 }
+                addSpan(i..<next, .string)   // $'...' 全体
+                i = next
+                continue
             }
 
             // single quote
             if b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end, escape: FC.backSlash) {
-                case .found(let next):
-                    addSpan(i..<next, .string)
-                    i = next
-                    continue
-                case .stopped(_), .notFound:
+                guard let next = quotedEnd(quote: FC.singleQuote, in: i..<end,
+                                           escape: FC.backSlash) else {
                     addSpan(i..<end, .string)
                     return .inSingleQuote
                 }
+                addSpan(i..<next, .string)
+                i = next
+                continue
             }
 
             // double quote (Shell)
@@ -843,7 +716,7 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // heredoc start
-            if b == FC.lt, (i + 1) < end, skeleton[i + 1] == FC.lt {
+            if b == FC.lt, (i + 1) < end, storage.ascii(at: i + 1) == FC.lt {
                 let (entry, nextIndex) = parseHeredocStart(lineRange: i..<end, at: i)
                 if let e = entry { pendingHeredocs.append(e) }
                 i = max(nextIndex, i + 2)
@@ -860,26 +733,23 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // keyword
-            if b.isIdentStartAZ_ {
-                var j = i + 1
-                while j < end, skeleton[j].isIdentPartAZ09_ { j += 1 }
+            if b?.isIdentStartAZ_ ?? isNonASCII(at: i) {
+                let j = skipIdentifier(from: i + 1, to: end)
                 let wordRange = i..<j
-                if skeleton.matches(words: keywords, in: wordRange) {
+                if matchesKeyword(in: wordRange) {
                     addSpan(wordRange, .keyword)
                 }
                 // "case" を見たら、この行内に "in" があるか探す（簡易）
                 if (j - i) == _tokenCase.count,
-                   skeleton.compare(word: _tokenCase, in: i..<j) == 0 {
+                   storage.compare(i..<j, with: _tokenCase) == 0 {
 
                     var p = j
                     while p < end {
-                        let cc = skeleton[p]
-                        if cc.isIdentStartAZ_ {
-                            var q = p + 1
-                            while q < end, skeleton[q].isIdentPartAZ09_ { q += 1 }
+                        if isIdentifierStart(at: p) {
+                            let q = skipIdentifier(from: p + 1, to: end)
 
                             if (q - p) == _tokenIn.count,
-                               skeleton.compare(word: _tokenIn, in: p..<q) == 0 {
+                               storage.compare(p..<q, with: _tokenIn) == 0 {
                                 nextStateFromCase = .inCasePattern
                                 break
                             }
@@ -914,139 +784,68 @@ final class KSyntaxParserSh: KSyntaxParser {
     // Shell の $(...) を考慮し、$(...) 内の " では閉じない。
     // 見つからなければ nil（= 行内に閉じが無い）
     private func skipDoubleQuotedInLineSh(in range: Range<Int>) -> Int? {
-        let skeleton = storage.skeletonString
-        let end = range.upperBound
-        var i = range.lowerBound
-
-        // range.lowerBound は " の位置の前提
-        if i >= end { return nil }
-        if skeleton[i] != FC.doubleQuote { return nil }
-
-        i += 1
-
-        while i < end {
-            let b = skeleton[i]
-
-            // \" など（最低限、次の1文字を飛ばす）
-            if b == FC.backSlash {
-                if i + 1 < end {
-                    i += 2
-                } else {
-                    i += 1
-                }
-                continue
-            }
-
-            // $(...) をスキップ（中の " は外側を閉じない）
-            if b == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftParen {
-                // "$((" は算術展開
-                if (i + 2) < end, skeleton[i + 2] == FC.leftParen {
-                    if let next = skipArithmeticExpansionInLineSh(startingAtDollar: i, end: end) {
-                        i = next
-                        continue
-                    }
-                    return nil
-                }
-
-                // "$(" はコマンド置換
-                if let next = skipCommandSubstitutionInLineSh(startingAtDollar: i, end: end) {
-                    i = next
-                    continue
-                }
-                return nil
-            }
-
-            // 閉じ "
-            if b == FC.doubleQuote {
-                return i + 1
-            }
-
-            i += 1
-        }
-
-        return nil
+        guard !range.isEmpty, storage.ascii(at: range.lowerBound) == FC.doubleQuote else { return nil }
+        return closingDoubleQuote(from: range.lowerBound + 1, to: range.upperBound, skipBraceExpansion: false)
     }
 
-    // ダブルクォート継続中（行頭が " とは限らない）で、この行内の閉じ " を探す。
-    // 見つかれば「閉じ " の次 index」を返す。見つからなければ nil。
-    // 途中の $(...) は中身をスキップし、その中の " で閉じない。
+    // ダブルクォート継続中は従来通り ${...} もスキップする。
     private func findClosingDoubleQuoteInContinuation(startIndex: Int, end: Int) -> Int? {
-        let skeleton = storage.skeletonString
-        var i = startIndex
+        return closingDoubleQuote(from: startIndex, to: end, skipBraceExpansion: true)
+    }
 
-        while i < end {
-            let b = skeleton[i]
+    private func closingDoubleQuote(from start: Int, to end: Int, skipBraceExpansion: Bool) -> Int? {
+        var i = start
 
-            // エスケープ
-            if b == FC.backSlash {
-                if i + 1 < end { i += 2 } else { i += 1 }
+        while i < end, let hit = storage.scan(in: i..<end, targets: [FC.doubleQuote, FC.dollar], escape: FC.backSlash) {
+            i = hit.index
+            if hit.ascii == FC.doubleQuote { return i + 1 }
+
+            if skipBraceExpansion, i + 1 < end, storage.ascii(at: i + 1) == FC.leftBrace {
+                guard let rr = scanVariableOrSubstitution(lineRange: i..<end, at: i) else { return nil }
+                i = rr.upperBound
                 continue
             }
 
-            // ${...} を飛ばす（中で $(), $(( )) があっても崩れないように）
-            if b == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftBrace {
-                // ここは scanVariableOrSubstitution を使う（すでに ${...} 強化済みの前提）
-                if let rr = scanVariableOrSubstitution(lineRange: i..<end, at: i) {
-                    i = rr.upperBound
-                    continue
+            // $(...) / $((...)) の中のquoteは外側のquoteを閉じない。
+            if i + 1 < end, storage.ascii(at: i + 1) == FC.leftParen {
+                let next: Int?
+                if i + 2 < end, storage.ascii(at: i + 2) == FC.leftParen {
+                    next = skipArithmeticExpansionInLineSh(startingAtDollar: i, end: end)
+                } else {
+                    next = skipCommandSubstitutionInLineSh(startingAtDollar: i, end: end)
                 }
-                return nil
+                guard let next else { return nil }
+                i = next
+                continue
             }
-
-            // $((...)) を優先
-            if b == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftParen {
-                if (i + 2) < end, skeleton[i + 2] == FC.leftParen {
-                    if let nextIndex = skipArithmeticExpansionInLineSh(startingAtDollar: i, end: end) {
-                        i = nextIndex
-                        continue
-                    }
-                    return nil
-                }
-
-                // $(...) コマンド置換
-                if let nextIndex = skipCommandSubstitutionInLineSh(startingAtDollar: i, end: end) {
-                    i = nextIndex
-                    continue
-                }
-                return nil
-            }
-
-            // 閉じ "
-            if b == FC.doubleQuote {
-                return i + 1
-            }
-
             i += 1
         }
-
         return nil
     }
 
     // "$(" から始まる command substitution を、対応する ")" までスキップして次 index を返す。
     // 行内で閉じなければ nil。
     private func skipCommandSubstitutionInLineSh(startingAtDollar dollarIndex: Int, end: Int) -> Int? {
-        let skeleton = storage.skeletonString
 
         // "$(" の前提
         if dollarIndex + 1 >= end { return nil }
-        if skeleton[dollarIndex] != FC.dollar { return nil }
-        if skeleton[dollarIndex + 1] != FC.leftParen { return nil }
+        if storage.ascii(at: dollarIndex) != FC.dollar { return nil }
+        if storage.ascii(at: dollarIndex + 1) != FC.leftParen { return nil }
 
         var depth = 1
         var i = dollarIndex + 2
 
-        while i < end {
-            let b = skeleton[i]
+        while i < end, let hit = storage.scan(in: i..<end,
+                                             targets: [FC.singleQuote, FC.doubleQuote, FC.dollar, FC.rightParen],
+                                             escape: FC.backSlash) {
+            i = hit.index
+            let b = hit.ascii
 
             // single quote: 次の ' まで（エスケープなし）
             if b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end, escape: nil) {
-                case .found(let next):
-                    i = next
-                    continue
-                case .stopped(_), .notFound:
-                    return nil
-                }
+                guard let next = quotedEnd(quote: FC.singleQuote, in: i..<end, escape: nil) else { return nil }
+                i = next
+                continue
             }
 
             // double quote: Shell 仕様で " を探す（$(...) を考慮）
@@ -1060,7 +859,7 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // ネストする $(...)
-            if b == FC.dollar, i + 1 < end, skeleton[i + 1] == FC.leftParen {
+            if b == FC.dollar, i + 1 < end, storage.ascii(at: i + 1) == FC.leftParen {
                 depth += 1
                 i += 2
                 continue
@@ -1076,16 +875,6 @@ final class KSyntaxParserSh: KSyntaxParser {
                 continue
             }
 
-            // ざっくりエスケープ
-            if b == FC.backSlash {
-                if i + 1 < end {
-                    i += 2
-                } else {
-                    i += 1
-                }
-                continue
-            }
-
             i += 1
         }
 
@@ -1094,24 +883,25 @@ final class KSyntaxParserSh: KSyntaxParser {
     
     // "$(( ... ))" を行内で閉じる範囲までスキップして次 index を返す。閉じなければ nil。
     private func skipArithmeticExpansionInLineSh(startingAtDollar dollarIndex: Int, end: Int) -> Int? {
-        let skeleton = storage.skeletonString
         if dollarIndex + 2 >= end { return nil }
-        if skeleton[dollarIndex] != FC.dollar { return nil }
-        if skeleton[dollarIndex + 1] != FC.leftParen { return nil }
-        if skeleton[dollarIndex + 2] != FC.leftParen { return nil }   // "$(("
+        if storage.ascii(at: dollarIndex) != FC.dollar { return nil }
+        if storage.ascii(at: dollarIndex + 1) != FC.leftParen { return nil }
+        if storage.ascii(at: dollarIndex + 2) != FC.leftParen { return nil }   // "$(("
 
         var depth = 1
         var i = dollarIndex + 3
 
-        while i < end {
-            let b = skeleton[i]
+        while i < end, let hit = storage.scan(in: i..<end,
+                                             targets: [FC.singleQuote, FC.doubleQuote, FC.leftParen, FC.rightParen],
+                                             escape: FC.backSlash) {
+            i = hit.index
+            let b = hit.ascii
 
             // 中の '...' / "..." は飛ばす（"..." では $(...) も考慮）
             if b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end, escape: FC.backSlash) {
-                case .found(let next): i = next; continue
-                case .stopped(_), .notFound: return nil
-                }
+                guard let next = quotedEnd(quote: FC.singleQuote, in: i..<end, escape: FC.backSlash) else { return nil }
+                i = next
+                continue
             }
             if b == FC.doubleQuote {
                 if let next = skipDoubleQuotedInLineSh(in: i..<end) { i = next; continue }
@@ -1119,23 +909,17 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // ネストする "((" は深さ+1
-            if b == FC.leftParen, (i + 1) < end, skeleton[i + 1] == FC.leftParen {
+            if b == FC.leftParen, (i + 1) < end, storage.ascii(at: i + 1) == FC.leftParen {
                 depth += 1
                 i += 2
                 continue
             }
 
             // 閉じる "))" は深さ-1、0になったら終了
-            if b == FC.rightParen, (i + 1) < end, skeleton[i + 1] == FC.rightParen {
+            if b == FC.rightParen, (i + 1) < end, storage.ascii(at: i + 1) == FC.rightParen {
                 depth -= 1
                 i += 2
                 if depth == 0 { return i }
-                continue
-            }
-
-            // ざっくりエスケープ
-            if b == FC.backSlash {
-                if i + 1 < end { i += 2 } else { i += 1 }
                 continue
             }
 
@@ -1149,25 +933,20 @@ final class KSyntaxParserSh: KSyntaxParser {
     // startIndex はこの行内の開始位置。
     // end に到達した時点の状態を返す（閉じ切っていれば depth == 0）。
     private func scanCommandSubstitutionStateInLine(startIndex: Int, end: Int, depth: Int, quote: KCommandQuoteState) -> (depth: Int, quote: KCommandQuoteState) {
-        let skeleton = storage.skeletonString
 
         var d = depth
         var q = quote
         var i = startIndex
 
         while i < end {
-            let b = skeleton[i]
-
             // quote 継続中
             if q == .single {
-                switch skeleton.scan(in: i..<end, targets: [FC.singleQuote], escape: nil) {
-                case .notFound:
+                guard let close = storage.scan(in: i..<end, targets: [FC.singleQuote], escape: nil)?.index else {
                     return (d, .single)
-                case .hit(let index, _):
-                    i = index + 1
-                    q = .none
-                    continue
                 }
+                i = close + 1
+                q = .none
+                continue
             } else if q == .double {
                 // " の中身位置(i)から閉じ " を探す（$(), $(( )), ${} も安全にスキップ）
                 if let next = findClosingDoubleQuoteInContinuation(startIndex: i, end: end) {
@@ -1182,6 +961,12 @@ final class KSyntaxParserSh: KSyntaxParser {
             // コメント（command substitution 中でも # はここではコメント扱いにしない。必要なら後で検討）
             // ここでは何もしない。
 
+            guard let hit = storage.scan(in: i..<end,
+                                         targets: [FC.singleQuote, FC.doubleQuote, FC.dollar, FC.rightParen],
+                                         escape: FC.backSlash) else { break }
+            i = hit.index
+            let b = hit.ascii
+
             // 新規 quote 開始
             if b == FC.singleQuote {
                 q = .single
@@ -1195,7 +980,7 @@ final class KSyntaxParserSh: KSyntaxParser {
             }
 
             // ネストする $(...)
-            if b == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftParen {
+            if b == FC.dollar, (i + 1) < end, storage.ascii(at: i + 1) == FC.leftParen {
                 d += 1
                 i += 2
                 continue
@@ -1211,12 +996,6 @@ final class KSyntaxParserSh: KSyntaxParser {
                 continue
             }
 
-            // ざっくりエスケープ
-            if b == FC.backSlash {
-                if i + 1 < end { i += 2 } else { i += 1 }
-                continue
-            }
-
             i += 1
         }
 
@@ -1225,10 +1004,9 @@ final class KSyntaxParserSh: KSyntaxParser {
 
     // neutral の行内で "$(" を見つけたら開始し、この行末までの state を返す（depth>=1）。
     private func startCommandSubstitutionStateInLine(dollarIndex: Int, end: Int) -> (depth: Int, quote: KCommandQuoteState)? {
-        let skeleton = storage.skeletonString
         if dollarIndex + 1 >= end { return nil }
-        if skeleton[dollarIndex] != FC.dollar { return nil }
-        if skeleton[dollarIndex + 1] != FC.leftParen { return nil }
+        if storage.ascii(at: dollarIndex) != FC.dollar { return nil }
+        if storage.ascii(at: dollarIndex + 1) != FC.leftParen { return nil }
 
         return scanCommandSubstitutionStateInLine(startIndex: dollarIndex + 2, end: end, depth: 1, quote: .none)
     }
@@ -1238,113 +1016,81 @@ final class KSyntaxParserSh: KSyntaxParser {
     // MARK: - Helpers (heredoc)
 
     private func isHeredocTerminatorLine(lineRange: Range<Int>, entry: KHeredocEntry) -> Bool {
-        let skeleton = storage.skeletonString
-
+        let end = lineRange.upperBound
         var start = lineRange.lowerBound
         if entry.allowLeadingTabs {
-            while start < lineRange.upperBound, skeleton[start] == FC.tab {
-                start += 1
-            }
+            start = storage.skip(in: start..<end, allowed: [FC.tab],
+                                 includeNonASCII: false, direction: .forward)?.upperBound ?? start
         }
-
-        let len = lineRange.upperBound - start
-        if len != entry.label.count { return false }
-        if entry.label.isEmpty { return false }
-
-        let slice = skeleton.bytes(in: start..<lineRange.upperBound)
-        return slice.elementsEqual(entry.label)
+        guard entry.length > 0, end - start == entry.length else { return false }
+        return storage.compare(start..<end, with: String(decoding: entry.label, as: UTF8.self)) == 0
     }
 
     private func parseHeredocStart(lineRange: Range<Int>, at index: Int) -> (KHeredocEntry?, Int) {
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
-
-        // index は '<'（次も '<' の前提）
         var i = index + 2
         var allowTabs = false
 
-        if i < end, skeleton[i] == FC.minus {
+        if i < end, storage.ascii(at: i) == FC.minus {
             allowTabs = true
             i += 1
         }
 
-        i = skeleton.skipSpaces(from: i, to: end)
+        skipSpaces(&i, end)
         if i >= end { return (nil, i) }
 
-        // delimiter は quoted / unquoted だが、シェルの厳密ルールまでは追わず「妥当な token」だけ拾う（誤爆回避優先）
-        let q = skeleton[i]
-        if q == FC.singleQuote || q == FC.doubleQuote {
-            // quoted delimiter
-            let quote = q
-            i += 1
-            let labelStart = i
+        func entry(in range: Range<Int>) -> KHeredocEntry? {
+            guard !range.isEmpty else { return nil }
+            return KHeredocEntry(label: Array(storage.string(in: range).utf8),
+                                 length: range.count, allowLeadingTabs: allowTabs)
+        }
 
-            while i < end {
-                if skeleton[i] == quote {
-                    let labelEnd = i
-                    let labelBytes = Array(skeleton.bytes(in: labelStart..<labelEnd))
-                    if labelBytes.isEmpty { return (nil, i + 1) }
-
-                    let e = KHeredocEntry(label: labelBytes, allowLeadingTabs: allowTabs)
-                    return (e, i + 1)
-                }
-                i += 1
+        // quoted delimiter（既存通りエスケープの解釈はしない）
+        if let quote = storage.ascii(at: i), quote == FC.singleQuote || quote == FC.doubleQuote {
+            let start = i + 1
+            guard let hit = storage.scan(in: start..<end, targets: [quote], escape: nil) else {
+                return (nil, end)
             }
-
-            // 閉じ quote が無い：無効扱い
-            return (nil, end)
+            return (entry(in: start..<hit.index), hit.index + 1)
         }
 
-        // unquoted delimiter：空白または簡単な区切りで止める（保守的）
-        let labelStart = i
-        while i < end {
-            let b = skeleton[i]
-            if b == FC.space || b == FC.tab { break }
-            if b == FC.semicolon || b == FC.pipe || b == FC.ampersand { break }
-            if b == FC.lt || b == FC.gt { break }
-            if b == FC.leftParen || b == FC.rightParen { break }
-            i += 1
-        }
-
-        let labelEnd = i
-        let labelBytes = Array(skeleton.bytes(in: labelStart..<labelEnd))
-        if labelBytes.isEmpty { return (nil, i) }
-
-        let e = KHeredocEntry(label: labelBytes, allowLeadingTabs: allowTabs)
-        return (e, i)
+        // unquoted delimiter：従来の区切り文字で停止。
+        let stop = storage.scan(in: i..<end, targets: [FC.space, FC.tab, FC.semicolon, FC.pipe,
+                                                       FC.ampersand, FC.lt, FC.gt, FC.leftParen, FC.rightParen],
+                                escape: nil)?.index ?? end
+        return (entry(in: i..<stop), stop)
     }
 
     // MARK: - Helpers (variable)
 
     func scanVariableOrSubstitution(lineRange: Range<Int>, at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
 
         if index >= end { return nil }
-        if skeleton[index] != FC.dollar { return nil }
+        if storage.ascii(at: index) != FC.dollar { return nil }
 
         let next = index + 1
         if next >= end { return index..<(index + 1) }
 
-        let b = skeleton[next]
+        let b = storage.ascii(at: next)
 
         // ${...}（Shell寄り：中の "..." / '...' / $() / $(( )) を飛ばしつつ最初の対応 } まで）
         if b == FC.leftBrace {
             var i = next + 1
             var braceDepth = 1
 
-            while i < end {
-                let c = skeleton[i]
+            while i < end, let hit = storage.scan(in: i..<end,
+                                                  targets: [FC.singleQuote, FC.doubleQuote, FC.dollar, FC.rightBrace],
+                                                  escape: FC.backSlash) {
+                i = hit.index
+                let c = hit.ascii
 
                 // quote を飛ばす
                 if c == FC.singleQuote {
-                    switch skeleton.skipQuotedInLine(for: c, in: i..<end, escape: FC.backSlash) {
-                    case .found(let nextIndex):
-                        i = nextIndex
-                        continue
-                    case .stopped(_), .notFound:
-                        return index..<end
-                    }
+                    guard let nextIndex = quotedEnd(quote: FC.singleQuote, in: i..<end,
+                                                    escape: FC.backSlash) else { return index..<end }
+                    i = nextIndex
+                    continue
                 }
 
                 if c == FC.doubleQuote {
@@ -1356,8 +1102,8 @@ final class KSyntaxParserSh: KSyntaxParser {
                 }
 
                 // $((...)) を優先
-                if c == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftParen {
-                    if (i + 2) < end, skeleton[i + 2] == FC.leftParen {
+                if c == FC.dollar, (i + 1) < end, storage.ascii(at: i + 1) == FC.leftParen {
+                    if (i + 2) < end, storage.ascii(at: i + 2) == FC.leftParen {
                         if let nextIndex = skipArithmeticExpansionInLineSh(startingAtDollar: i, end: end) {
                             i = nextIndex
                             continue
@@ -1372,7 +1118,7 @@ final class KSyntaxParserSh: KSyntaxParser {
                 }
 
                 // ネストする ${...}（最低限 depth を追う）
-                if c == FC.dollar, (i + 1) < end, skeleton[i + 1] == FC.leftBrace {
+                if c == FC.dollar, (i + 1) < end, storage.ascii(at: i + 1) == FC.leftBrace {
                     braceDepth += 1
                     i += 2
                     continue
@@ -1385,12 +1131,6 @@ final class KSyntaxParserSh: KSyntaxParser {
                     if braceDepth == 0 {
                         return index..<i
                     }
-                    continue
-                }
-
-                // ざっくりエスケープ
-                if c == FC.backSlash {
-                    if i + 1 < end { i += 2 } else { i += 1 }
                     continue
                 }
 
@@ -1409,12 +1149,8 @@ final class KSyntaxParserSh: KSyntaxParser {
         }
 
         // $NAME
-        if b.isIdentStartAZ_ {
-            var i = next + 1
-            while i < end, skeleton[i].isIdentPartAZ09_ {
-                i += 1
-            }
-            return index..<i
+        if isIdentifierStart(at: next) {
+            return index..<skipIdentifier(from: next + 1, to: end)
         }
 
         return index..<(index + 1)
