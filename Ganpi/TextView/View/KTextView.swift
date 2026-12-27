@@ -3153,18 +3153,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return nil
         }
 
-        let skeletonString = textStorage.skeletonString
-        var currentIndex = range.lowerBound
-
-        while currentIndex < range.upperBound {
-            let byte = skeletonString[currentIndex]
-            if byte != FC.space && byte != FC.tab {
-                break
-            }
-            currentIndex += 1
-        }
-
-        return currentIndex
+        return textStorage.skip(in: range, allowed: [FC.space, FC.tab],
+                                includeNonASCII: false, direction: .forward)?.upperBound ?? range.lowerBound
     }
     
     @discardableResult
@@ -3685,9 +3675,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
                 continue
             }
             
-            let isSeparatorRange = range.allSatisfy {
-                textStorage.caretWordSeparators.contains(textStorage.skeletonString[$0])
-            }
+            let isSeparatorRange = textStorage.skip(in: range, allowed: textStorage.caretWordSeparators,
+                                                    includeNonASCII: false, direction: .forward) == range
             if !isSeparatorRange {
                 return range
             }
@@ -3728,9 +3717,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
                 continue
             }
 
-            let isSeparatorRange = range.allSatisfy {
-                textStorage.caretWordSeparators.contains(textStorage.skeletonString[$0])
-            }
+            let isSeparatorRange = textStorage.skip(in: range, allowed: textStorage.caretWordSeparators,
+                                                    includeNonASCII: false, direction: .forward) == range
             if isSeparatorRange {
                 if range.lowerBound == 0 { return nil }
                 index = range.lowerBound - 1
@@ -3750,8 +3738,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     }
     
     // for token.
+    private static let _tokenDelimiters = [FC.space, FC.tab, FC.lf]
+    private static let _tokenBytes = (UInt8(0)..<UInt8(0x80)).filter {
+        $0 != FC.space && $0 != FC.tab && $0 != FC.lf
+    }
+
     private func tokenRange(at index: Int) -> Range<Int>? {
-        let skeletonString = textStorage.skeletonString
         let count = textStorage.count
 
         guard count > 0 else {
@@ -3768,8 +3760,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return nil
         }
 
-        if isTokenDelimiter(skeletonString[tokenIndex]) {
-            if tokenIndex > 0, !isTokenDelimiter(skeletonString[tokenIndex - 1]) {
+        if isTokenDelimiter(textStorage.ascii(at: tokenIndex)) {
+            if tokenIndex > 0, !isTokenDelimiter(textStorage.ascii(at: tokenIndex - 1)) {
                 tokenIndex -= 1
             } else {
                 return nil
@@ -3777,14 +3769,19 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         }
 
         var lowerBound = tokenIndex
-        while lowerBound > 0, !isTokenDelimiter(skeletonString[lowerBound - 1]) {
-            lowerBound -= 1
+        while lowerBound > 0 {
+            lowerBound = textStorage.skip(in: 0..<lowerBound, allowed: Self._tokenBytes,
+                                          includeNonASCII: true, direction: .backward)?.lowerBound ?? lowerBound
+            // CRLF等の複数バイトASCIIクラスタも、従来どおり区切り文字にしない。
+            if lowerBound > 0, textStorage.ascii(at: lowerBound - 1) == nil {
+                lowerBound -= 1
+                continue
+            }
+            break
         }
 
-        var upperBound = tokenIndex + 1
-        while upperBound < count, !isTokenDelimiter(skeletonString[upperBound]) {
-            upperBound += 1
-        }
+        let upperBound = textStorage.scan(in: (tokenIndex + 1)..<count,
+                                          targets: Self._tokenDelimiters, escape: nil)?.index ?? count
 
         return lowerBound..<upperBound
     }
@@ -3814,16 +3811,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return nil
         }
 
-        let skeletonString = textStorage.skeletonString
         var index = startIndex
 
         while index < count {
-            let byte = skeletonString[index]
-
-            if isTokenDelimiter(byte) {
-                index += 1
-                continue
-            }
+            index = textStorage.skip(in: index..<count, allowed: Self._tokenDelimiters,
+                                     includeNonASCII: false, direction: .forward)?.upperBound ?? index
+            guard index < count else { return nil }
 
             guard let range = tokenRange(at: index) else {
                 index += 1
@@ -3866,19 +3859,13 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return nil
         }
 
-        let skeletonString = textStorage.skeletonString
         var index = startIndex - 1
 
         while index >= 0 {
-            let byte = skeletonString[index]
-
-            if isTokenDelimiter(byte) {
-                if index == 0 {
-                    return nil
-                }
-                index -= 1
-                continue
-            }
+            let end = index + 1
+            index = (textStorage.skip(in: 0..<end, allowed: Self._tokenDelimiters,
+                                      includeNonASCII: false, direction: .backward)?.lowerBound ?? end) - 1
+            guard index >= 0 else { return nil }
 
             guard let range = tokenRange(at: index) else {
                 if index == 0 {
@@ -3902,7 +3889,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         return nil
     }
 
-    private func isTokenDelimiter(_ byte: UInt8) -> Bool {
+    private func isTokenDelimiter(_ byte: UInt8?) -> Bool {
         byte == FC.space || byte == FC.tab || byte == FC.lf
     }
     
@@ -4096,9 +4083,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         // インデント外：直前がスペースなら1つ削除
         guard isInIndent else {
             if caret > paragraph.range.lowerBound {
-                let skel = textStorage.skeletonString
                 let prev = caret - 1
-                if skel[prev] == FC.space {
+                if textStorage.ascii(at: prev) == FC.space {
                     textStorage.replaceString(in: prev..<caret, with: "")
                 }
             }
@@ -4106,8 +4092,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         }
 
         // ★ まずタブを優先的に食う
-        let skel = textStorage.skeletonString
-        if caret > head.lowerBound, skel[caret - 1] == FC.tab {
+        if caret > head.lowerBound, textStorage.ascii(at: caret - 1) == FC.tab {
             textStorage.replaceString(in: (caret - 1)..<caret, with: "")
             return
         }
@@ -4115,12 +4100,9 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         // タブでなければ、前ストップまでのスペースを削除
         let delta = paragraph.tabStopDeltaInIndent(at: caret, tabWidth: tabWidth, direction: .backward)
 
-        var to = caret
-        var remain = delta
-        while remain > 0, to > head.lowerBound, skel[to - 1] == FC.space {
-            to -= 1
-            remain -= 1
-        }
+        let limit = max(head.lowerBound, caret - delta)
+        let to = textStorage.skip(in: limit..<caret, allowed: [FC.space],
+                                  includeNonASCII: false, direction: .backward)?.lowerBound ?? caret
         if to < caret {
             textStorage.replaceString(in: to..<caret, with: "")
         }
@@ -4133,14 +4115,14 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         let caret = caretIndex
         if textStorage.count < 2 || caret == 0 { return }
         var replace:Range<Int>
-        if caret == textStorage.count || textStorage.skeletonString[caret] == FC.lf {
+        if caret == textStorage.count || textStorage.ascii(at: caret) == FC.lf {
             replace = caret - 2..<caret // if the caret stays end of the text, last 2 characters will transpose.
         } else {
             replace = caret - 1..<caret + 1
         }
         guard let left = textStorage[replace.lowerBound], let right = textStorage[replace.lowerBound + 1] else { log("left or right char is nil.",from:self); return }
         // if target characters contain LF, no transpose.
-        if (textStorage.skeletonString[replace.lowerBound] == FC.lf || textStorage.skeletonString[replace.lowerBound + 1] == FC.lf) { return }
+        if left == "\n" || right == "\n" { return }
         textStorage.replaceCharacters(in: replace, with: [right, left])
         caretIndex = replace.lowerBound + 1
     }

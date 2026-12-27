@@ -245,56 +245,26 @@ extension KTextView {
         guard let range = textStorage.lineRange(in: selectionRange) else { log("out of range.", from: self); return }
         if range.isEmpty { return }
         
-        let skeleton = textStorage.skeletonString
         let tabWidth = layoutManager.tabWidth
-        
-        var headSpaces = 0         // 見た目幅（tabはtabWidth換算）
-        var headChars  = 0         // 実際に行頭で消費した“文字数”
-        var lineStart  = range.lowerBound
-        var inHead     = true
+        let paragraphs = textStorage.paragraphs
+        let firstLine = textStorage.lineIndex(at: range.lowerBound)
+        let lastLine = textStorage.lineIndex(at: range.upperBound)
         var repArray: [String] = []
-        
-        for i in range {
-            let ch = skeleton[i]
-            
-            if inHead, ch == FC.tab {
-                headSpaces += tabWidth
-                headChars  += 1
-                continue
-            } else if inHead, ch == FC.space {
-                headSpaces += 1
-                headChars  += 1
-                continue
-            } else if ch == FC.lf {
-                // 本文は“行頭インデントの文字数”をスキップして切り出す
-                let contentStart = lineStart + headChars
-                let newWidth = max(headSpaces + tabWidth * direction.rawValue, 0)
-                let header = String(repeating: " ", count: newWidth)
-                repArray.append(header + textStorage.string(in: contentStart..<i))
-                
-                // 次の行の初期化
-                lineStart  = i + 1
-                headSpaces = 0
-                headChars  = 0
-                inHead     = true
-                continue
-            }
-            
-            if inHead {
-                // はじめて非インデント文字に到達
-                inHead = false
-            }
+        repArray.reserveCapacity(lastLine - firstLine + 1)
+
+        for line in firstLine...lastLine {
+            let paragraph = paragraphs[line]
+            let (spaces, tabs) = paragraph.leadingSpacesAndTabs()
+            // シフト時は従来どおりすべてのタブをtabWidth換算する。
+            let headWidth = spaces + tabs * tabWidth
+            let contentStart = paragraph.range.lowerBound + spaces + tabs
+            let newWidth = max(headWidth + tabWidth * direction.rawValue, 0)
+            let header = String(repeating: " ", count: newWidth)
+            repArray.append(header + textStorage.string(in: contentStart..<paragraph.range.upperBound))
         }
-        
-        // 最終行（改行で終わらない行）
-        let contentStart = lineStart + headChars
-        let newWidth = max(headSpaces + tabWidth * direction.rawValue, 0)
-        let header = String(repeating: " ", count: newWidth)
-        repArray.append(header + textStorage.string(in: contentStart..<range.upperBound))
-        
-        // ドキュメントの改行コードで結合（LF固定にしない）
+
         let res = repArray.joined(separator: "\n")
-        
+
         textStorage.replaceString(in: range, with: res)
         selectionRange = range.lowerBound ..< (range.lowerBound + res.count)
     }
@@ -941,8 +911,6 @@ extension KTextView {
 
         guard let opr = symbol.singleByteValue else { log("#02",from:self); return }
 
-        let skeleton = textStorage.skeletonString
-
         // 各行の left/right を保持（nil は「演算子なし行」）
         var params: [(left: Range<Int>?, right: Range<Int>?)] = []
         params.reserveCapacity(indexRange.count)
@@ -955,44 +923,21 @@ extension KTextView {
             var leftRange: Range<Int>? = nil
             var rightRange: Range<Int>? = nil
 
-            // 演算子位置を探す
-            var opIndex: Int? = nil
-            for j in paragraph.range {
-                if skeleton[j] == opr {
-                    opIndex = j
-                    break
+            // 演算子位置を探す。
+            if let hit = textStorage.scan(in: paragraph.range, targets: [opr], escape: nil) {
+                let j = hit.index
+                var lR = paragraph.range.lowerBound..<j
+                var rR = (j + 1)..<paragraph.range.upperBound
+                let whitespace = [FC.space, FC.tab]
+
+                // 左辺末尾・右辺先頭の空白だけを除去する。
+                if let run = textStorage.skip(in: lR, allowed: whitespace,
+                                              includeNonASCII: false, direction: .backward) {
+                    lR = lR.lowerBound..<run.lowerBound
                 }
-            }
-
-            if let j = opIndex {
-                // 左辺：そのまま
-                var lR = paragraph.range.lowerBound ..< j
-                var rR = (j + 1) ..< paragraph.range.upperBound  // 演算子の次から右辺
-
-                // 左辺末尾の空白・タブは除去するが文字は消さない（範囲は縮めるのみ）
-                if !lR.isEmpty {
-                    var end = lR.upperBound
-                    for k in lR.reversed() {
-                        if skeleton[k] == FC.space || skeleton[k] == FC.tab {
-                            end = k
-                        } else {
-                            break
-                        }
-                    }
-                    lR = lR.lowerBound ..< end
-                }
-
-                // 右辺先頭の空白・タブも同様にスキップ
-                if !rR.isEmpty {
-                    var start = rR.lowerBound
-                    for k in rR {
-                        if skeleton[k] == FC.space || skeleton[k] == FC.tab {
-                            start = k + 1
-                        } else {
-                            break
-                        }
-                    }
-                    rR = start ..< rR.upperBound
+                if let run = textStorage.skip(in: rR, allowed: whitespace,
+                                              includeNonASCII: false, direction: .forward) {
+                    rR = run.upperBound..<rR.upperBound
                 }
 
                 leftRange = lR
@@ -1154,65 +1099,29 @@ extension KTextView {
             return
         }
         
-        let skeleton = textStorage.skeletonString
-        let bytes = Array(skeleton.bytes(in: selection))
-        
-        var hasTarget = false
-        for byte in bytes {
-            switch byte {
-            case FC.ampersand, FC.lt, FC.gt, FC.doubleQuote, FC.singleQuote:
-                hasTarget = true
-                break
-            default:
-                break
+        let replacements: [UInt8: String] = [
+            FC.ampersand: "&amp;", FC.lt: "&lt;", FC.gt: "&gt;",
+            FC.doubleQuote: "&quot;", FC.singleQuote: "&apos;"
+        ]
+        let targets = Array(replacements.keys)
+        var result = ""
+        var segmentStart = selection.lowerBound
+
+        while let hit = textStorage.scan(in: segmentStart..<selection.upperBound,
+                                         targets: targets, escape: nil) {
+            guard let replacement = replacements[hit.ascii] else { break }
+            if segmentStart < hit.index {
+                result += textStorage.string(in: segmentStart..<hit.index)
             }
-            if hasTarget { break }
+            result += replacement
+            segmentStart = hit.index + 1
         }
-        
-        guard hasTarget else {
+
+        guard segmentStart != selection.lowerBound else {
             NSSound.beep()
             return
         }
-        
-        var result = ""
-        result.reserveCapacity(selection.count)
-        
-        var segmentStart = selection.lowerBound
-        var index = selection.lowerBound
-        
-        while index < selection.upperBound {
-            let byte = skeleton[index]
-            
-            let replacement: String?
-            switch byte {
-            case FC.ampersand:
-                replacement = "&amp;"
-            case FC.lt:
-                replacement = "&lt;"
-            case FC.gt:
-                replacement = "&gt;"
-            case FC.doubleQuote:
-                replacement = "&quot;"
-            case FC.singleQuote:
-                replacement = "&apos;"
-            default:
-                replacement = nil
-            }
-            
-            guard let replacement else {
-                index += 1
-                continue
-            }
-            
-            if segmentStart < index {
-                result += textStorage.string(in: segmentStart..<index)
-            }
-            result += replacement
-            
-            index += 1
-            segmentStart = index
-        }
-        
+
         if segmentStart < selection.upperBound {
             result += textStorage.string(in: segmentStart..<selection.upperBound)
         }
@@ -1228,12 +1137,6 @@ extension KTextView {
             return
         }
         
-        let skeleton = textStorage.skeletonString
-        guard skeleton.containsSubsequence([FC.ampersand], in: selection) else {
-            NSSound.beep()
-            return
-        }
-        
         var result = ""
         result.reserveCapacity(selection.count)
         
@@ -1242,12 +1145,12 @@ extension KTextView {
         var didChange = false
         
         while scanIndex < selection.upperBound {
-            guard let ampIndex = skeleton.firstIndex(of: FC.ampersand, in: scanIndex..<selection.upperBound) else {
+            guard let ampIndex = textStorage.scan(in: scanIndex..<selection.upperBound, targets: [FC.ampersand], escape: nil)?.index else {
                 break
             }
             
             let semicolonSearchRange = (ampIndex + 1)..<selection.upperBound
-            guard let semicolonIndex = skeleton.firstIndex(of: FC.semicolon, in: semicolonSearchRange) else {
+            guard let semicolonIndex = textStorage.scan(in: semicolonSearchRange, targets: [FC.semicolon], escape: nil)?.index else {
                 scanIndex = ampIndex + 1
                 continue
             }
@@ -1441,8 +1344,7 @@ extension KTextView {
         guard let lineRange = textStorage.lineRange(at: selectionRange.upperBound) else {
             log("lineRange:nil"); return
         }
-        let slice = textStorage.skeletonString.bytes(in: lineRange)
-        guard !slice.isEmpty else { log("slice:empty"); return }
+        guard !lineRange.isEmpty else { log("lineRange:empty"); return }
         
         let span = KPairSpan(storage: textStorage, range: lineRange)
         
@@ -1548,12 +1450,9 @@ extension KTextView {
         func countLines(at range:Range<Int>) -> Int {
             if range.count == 0 { return 0 }
             
-            let skeleton = textStorage.skeletonString
-            var num = 0
-            for i in range {
-                if skeleton[i] == FC.lf { num += 1 }
-            }
-            return num + 1
+            // lineIndexは指定位置より前のLF数を返す。
+            return textStorage.lineIndex(at: range.upperBound)
+                - textStorage.lineIndex(at: range.lowerBound) + 1
         }
     }
     

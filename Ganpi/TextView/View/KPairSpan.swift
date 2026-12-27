@@ -39,36 +39,30 @@ final class KPairSpan: CustomStringConvertible {
         self.parent = parent
         self.bracketChar = 0
 
-        let bytes = storage.skeletonString.bytes
         let pairs: [UInt8: UInt8] = [
             FC.leftParen:   FC.rightParen,
             FC.leftBracket: FC.rightBracket,
             FC.leftBrace:   FC.rightBrace
         ]
         let quotes: Set<UInt8> = [FC.doubleQuote, FC.singleQuote, FC.backtick]
+        let targets = Array(pairs.keys) + Array(pairs.values) + Array(quotes)
 
         var stack: [KPairSpan] = [self]
         var i = range.lowerBound
         let end = range.upperBound
 
-        while i < end {
-            let c = bytes[i]
+        while let hit = storage.scan(in: i..<end, targets: targets, escape: nil) {
+            i = hit.index
+            let c = hit.ascii
 
             // --- クオート処理 ---
             if quotes.contains(c) {
                 let start = i
-                i += 1
-                while i < end {
-                    let d = bytes[i]
-                    if d == FC.backSlash { i += 2; continue }
-                    if d == c { break }
-                    i += 1
-                }
-                if i < end {
-                    let span = KPairSpan(bracketChar: c, range: start..<i + 1, parent: stack.last!)
-                    stack.last!.children.append(span)
-                }
-                i += 1
+                guard let closing = storage.scan(in: (i + 1)..<end, targets: [c],
+                                                 escape: FC.backSlash) else { break }
+                i = closing.index + 1
+                let span = KPairSpan(bracketChar: c, range: start..<i, parent: stack.last!)
+                stack.last!.children.append(span)
                 continue
             }
 

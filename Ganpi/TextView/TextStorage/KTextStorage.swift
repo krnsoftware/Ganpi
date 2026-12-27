@@ -89,7 +89,6 @@ protocol KTextStorageCommon: AnyObject {
 // 読み取り専用プロトコル
 protocol KTextStorageReadable: KTextStorageCommon {
     var string: String { get }
-    var skeletonString: KSkeletonString { get }
     var paragraphs: KTextParagraphs { get }
     var hardLineCount: Int { get } // if _character is empty, return 1. if end of chars is '\n', add 1.
     var newlineIndices: [Int] { get }
@@ -232,6 +231,7 @@ final class KTextStorage: KTextStorageProtocol {
         set { replaceCharacters(in: 0..<_characters.count, with: newValue) }
     }
     
+    // 現行実体を使うKTextStorage+Scanningの内部実装用。読み取りプロトコルには公開しない。
     var skeletonString: KSkeletonString {
         get { _skeletonString }
     }
@@ -596,10 +596,8 @@ final class KTextStorage: KTextStorageProtocol {
                 return leftRange
             }
             
-            let leftByte = skeletonString[index - 1]
-            let rightByte = skeletonString[index]
-            let leftIsSeparator = caretWordSeparators.contains(leftByte)
-            let rightIsSeparator = caretWordSeparators.contains(rightByte)
+            let leftIsSeparator = ascii(at: index - 1).map { caretWordSeparators.contains($0) } ?? false
+            let rightIsSeparator = ascii(at: index).map { caretWordSeparators.contains($0) } ?? false
             
             if !leftIsSeparator, rightIsSeparator {
                 return leftRange
@@ -624,7 +622,7 @@ final class KTextStorage: KTextStorageProtocol {
         if let range = spaceOrTabRunRange(at: index), range.contains(index) {
             return range
         }
-        if skeletonString[index] == FC.lf {
+        if ascii(at: index) == FC.lf {
             return index..<(index + 1)
         }
         if let range = japaneseClusterRange(at: index), range.contains(index) {
@@ -841,18 +839,13 @@ final class KTextStorage: KTextStorageProtocol {
         var i = max(0, min(index, n))
         if i == n { i = n - 1 }
 
-        @inline(__always)
-        func isSpaceTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
+        let whitespace = [FC.space, FC.tab]
+        guard let pivot = ascii(at: i), whitespace.contains(pivot) else { return nil }
 
-        let pivot = skeletonString[i]
-        guard isSpaceTab(pivot) else { return nil }
-
-        var lo = i
-        while lo > 0, isSpaceTab(skeletonString[lo - 1]) { lo -= 1 }
-
-        var hi = i + 1
-        while hi < n, isSpaceTab(skeletonString[hi]) { hi += 1 }
-
+        let lo = skip(in: 0..<i, allowed: whitespace,
+                      includeNonASCII: false, direction: .backward)?.lowerBound ?? i
+        let hi = skip(in: (i + 1)..<n, allowed: whitespace,
+                      includeNonASCII: false, direction: .forward)?.upperBound ?? (i + 1)
         return lo..<hi
     }
 
