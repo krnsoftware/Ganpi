@@ -18,6 +18,16 @@ final class KSyntaxParserGo: KSyntaxParser {
     private var _knownLineCount: Int? = nil
     private var _dirtyRange: Range<Int>? = nil
 
+    private let _identifierBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
+    private let _binaryDigits: [UInt8] = Array("01_".utf8)
+    private let _octalDigits: [UInt8] = Array("01234567_".utf8)
+    private let _decimalDigits: [UInt8] = Array("0123456789_".utf8)
+    private let _hexDigits: [UInt8] = Array("0123456789abcdefABCDEF_".utf8)
+
+    // Goの着色キーワードは従来通りASCIIに限定する。基底のUTF-8順を維持する。
+    private lazy var _keywordTexts: [String] = keywords.filter { $0.allSatisfy { $0 < 0x80 } }
+        .map { String(decoding: $0, as: UTF8.self) }
+
     init(storage: KTextStorageReadable) {
         super.init(storage: storage, type: .go)
     }
@@ -85,7 +95,6 @@ final class KSyntaxParserGo: KSyntaxParser {
     }
 
     override func ensureUpToDate(for range: Range<Int>) {
-        let skeleton = storage.skeletonString
         let lineCount = storage.hardLineCount
         // 基底クラスの編集通知は補完にも使われる。行キャッシュは独立して管理する。
         _ = consumeRescanPlan(for: range)
@@ -97,16 +106,15 @@ final class KSyntaxParserGo: KSyntaxParser {
         _knownLineCount = lineCount
 
         let requestedIndex = min(range.isEmpty ? range.lowerBound : range.upperBound - 1,
-                                 skeleton.count)
+                                 storage.count)
         let requestedLine = storage.lineIndex(at: requestedIndex)
-        let bytes = skeleton.bytes
 
         if let dirty = _dirtyRange {
             var state: KEndState = dirty.lowerBound == 0
                 ? .code : (_lineStates[dirty.lowerBound - 1] ?? .code)
             for line in dirty.lowerBound..<_lineStates.count {
                 let oldState = _lineStates[line]
-                state = parseLine(bytes: bytes, lineRange: storage.lineRange(atLineIndex: line),
+                state = parseLine(lineRange: storage.lineRange(atLineIndex: line),
                                   startState: state, emit: nil)
                 _lineStates[line] = state
                 // 変更範囲を通過して行末状態が収束したら終了する。
@@ -119,7 +127,7 @@ final class KSyntaxParserGo: KSyntaxParser {
         if requestedLine >= _lineStates.count {
             var state: KEndState = _lineStates.last.flatMap { $0 } ?? .code
             for line in _lineStates.count...requestedLine {
-                state = parseLine(bytes: bytes, lineRange: storage.lineRange(atLineIndex: line),
+                state = parseLine(lineRange: storage.lineRange(atLineIndex: line),
                                   startState: state, emit: nil)
                 _lineStates.append(state)
             }
@@ -132,13 +140,12 @@ final class KSyntaxParserGo: KSyntaxParser {
         guard !range.isEmpty else { return [] }
         ensureUpToDate(for: range)
 
-        let skeleton = storage.skeletonString
         let line = storage.lineIndex(at: range.lowerBound)
         let state: KEndState = line == 0 ? .code : (_lineStates[line - 1] ?? .code)
         var spans: [KAttributedSpan] = []
 
         // ワードラップした行でも、物理行の先頭から字句解析する。
-        _ = parseLine(bytes: skeleton.bytes, lineRange: storage.lineRange(atLineIndex: line),
+        _ = parseLine(lineRange: storage.lineRange(atLineIndex: line),
                       startState: state) { tokenRange, role in
             let lower = max(range.lowerBound, tokenRange.lowerBound)
             let upper = min(range.upperBound, tokenRange.upperBound)
@@ -152,13 +159,7 @@ final class KSyntaxParserGo: KSyntaxParser {
     // MARK: - 単語範囲と補完
 
     // Go の識別子は Unicode の文字・10進数字・アンダースコアからなる。
-    // skeleton の非ASCII代替文字 ('a') は元の文字で判定する。
-    private static func isIdentifierCharacter(_ byte: UInt8, original: Character,
-                                              atStart: Bool) -> Bool {
-        if byte != 0x61 {
-            return atStart ? byte.isIdentStartAZ_ : byte.isIdentPartAZ09_
-        }
-
+    private static func isIdentifierCharacter(_ original: Character, atStart: Bool) -> Bool {
         var requiresLetter = atStart
         for scalar in original.unicodeScalars {
             switch scalar.properties.generalCategory {
@@ -175,25 +176,35 @@ final class KSyntaxParserGo: KSyntaxParser {
         return true
     }
 
+    // 補完用の既存スナップショットはStage 2eで移行する。
+    private static func isIdentifierCharacter(_ byte: UInt8, original: Character,
+                                              atStart: Bool) -> Bool {
+        if byte != 0x61 {
+            return atStart ? byte.isIdentStartAZ_ : byte.isIdentPartAZ09_
+        }
+        return isIdentifierCharacter(original, atStart: atStart)
+    }
+
     override func wordRange(at index: Int) -> Range<Int>? {
-        let bytes = storage.skeletonString.bytes
+        let count = storage.count
         let characters = storage.characterSlice
         let base = characters.startIndex
-        guard index >= 0, index <= bytes.count else { return nil }
+        guard index >= 0, index <= count else { return nil }
 
-        func isPart(at position: Int) -> Bool {
-            Self.isIdentifierCharacter(bytes[position], original: characters[base + position],
-                                       atStart: false)
+        func isIdentifier(at position: Int, atStart: Bool) -> Bool {
+            if let byte = storage.ascii(at: position) {
+                return atStart ? byte.isIdentStartAZ_ : byte.isIdentPartAZ09_
+            }
+            return Self.isIdentifierCharacter(characters[base + position], atStart: atStart)
         }
 
         func containing(_ position: Int) -> Range<Int>? {
-            guard position >= 0, position < bytes.count, isPart(at: position) else { return nil }
+            guard position >= 0, position < count, isIdentifier(at: position, atStart: false) else { return nil }
             var left = position
             var right = position + 1
-            while left > 0, isPart(at: left - 1) { left -= 1 }
-            guard Self.isIdentifierCharacter(bytes[left], original: characters[base + left],
-                                             atStart: true) else { return nil }
-            while right < bytes.count, isPart(at: right) { right += 1 }
+            while left > 0, isIdentifier(at: left - 1, atStart: false) { left -= 1 }
+            guard isIdentifier(at: left, atStart: true) else { return nil }
+            while right < count, isIdentifier(at: right, atStart: false) { right += 1 }
             return left..<right
         }
 
@@ -314,7 +325,7 @@ final class KSyntaxParserGo: KSyntaxParser {
     private let _semicolonWords: Set<String> = ["break", "continue", "fallthrough", "return"]
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        guard storage.skeletonString.count > 0 else { return [] }
+        guard storage.count > 0 else { return [] }
         if let range, range.isEmpty { return [] }
         ensureStructure(through: storage.hardLineCount - 1)
         return _structureBlocks.flatMap { block in
@@ -346,8 +357,6 @@ final class KSyntaxParserGo: KSyntaxParser {
     private func ensureStructure(through line: Int) {
         let targetBlock = line / _structureBlockSize
         guard targetBlock >= _structureBlocks.count else { return }
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
         let lineCount = storage.hardLineCount
         var state = _structureBlocks.last?.endState ?? KStructureState()
 
@@ -358,7 +367,7 @@ final class KSyntaxParserGo: KSyntaxParser {
             var items: [KOutlineItem] = []
             var changes: [KContextChange] = []
             for lineIndex in firstLine..<lastLine {
-                scanStructureLine(bytes: bytes, lineRange: storage.lineRange(atLineIndex: lineIndex),
+                scanStructureLine(lineRange: storage.lineRange(atLineIndex: lineIndex),
                                   state: &state, items: &items, changes: &changes)
             }
             _structureBlocks.append(KStructureBlock(initialContext: initialContext, endState: state,
@@ -366,7 +375,7 @@ final class KSyntaxParserGo: KSyntaxParser {
         }
     }
 
-    private func scanStructureLine(bytes: [UInt8], lineRange: Range<Int>,
+    private func scanStructureLine(lineRange: Range<Int>,
                                    state: inout KStructureState, items: inout [KOutlineItem],
                                    changes: inout [KContextChange]) {
         func show(_ context: KContext, at index: Int) {
@@ -398,7 +407,7 @@ final class KSyntaxParserGo: KSyntaxParser {
         }
 
         func consume(_ range: Range<Int>, token: KStructureToken) {
-            let symbol: UInt8? = token == .symbol ? bytes[range.lowerBound] : nil
+            let symbol: UInt8? = token == .symbol ? storage.ascii(at: range.lowerBound) : nil
             let atBoundary = state.atBoundary
             let inReceiver = state.phase == .receiver && state.delimiters.count == 1
             // 関数本体・型本体の内部では名前の文字列化を省く。
@@ -489,7 +498,7 @@ final class KSyntaxParserGo: KSyntaxParser {
 
         // 着色と同じ字句走査を利用して、コメント・文字列の中を構造解析しない。
         let lexical = state.lexical
-        let endState = parseLine(bytes: bytes, lineRange: lineRange, startState: lexical,
+        let endState = parseLine(lineRange: lineRange, startState: lexical,
                                  structureEmit: consume, emit: nil)
         state.lexical = endState
         if endState != .rawString, state.atBoundary, state.canInsertSemicolon {
@@ -514,10 +523,33 @@ final class KSyntaxParserGo: KSyntaxParser {
             return j
         }
 
+        return scanNumber(from: start, end: end, asciiAt: { bytes[$0] },
+                          scanDigits: { scanDigits(from: $0, radix: $1) })
+    }
+
+    private func scanNumber(in range: Range<Int>) -> Int {
+        scanNumber(from: range.lowerBound, end: range.upperBound,
+                   asciiAt: { storage.ascii(at: $0) },
+                   scanDigits: { index, radix in
+            let allowed: [UInt8]
+            switch radix {
+            case 2: allowed = _binaryDigits
+            case 8: allowed = _octalDigits
+            case 16: allowed = _hexDigits
+            default: allowed = _decimalDigits
+            }
+            return storage.skip(in: index..<range.upperBound, allowed: allowed,
+                                includeNonASCII: false, direction: .forward)?.upperBound ?? index
+        })
+    }
+
+    private func scanNumber(from start: Int, end: Int,
+                            asciiAt: (Int) -> UInt8?,
+                            scanDigits: (Int, Int) -> Int) -> Int {
         var radix = 10
         var i = start
-        if bytes[start] == 0x30, start + 1 < end {
-            switch bytes[start + 1] {
+        if asciiAt(start) == 0x30, start + 1 < end {
+            switch asciiAt(start + 1) ?? 0 {
             case 0x62, 0x42: radix = 2  // b/B
             case 0x6F, 0x4F: radix = 8  // o/O
             case 0x78, 0x58: radix = 16 // x/X
@@ -527,31 +559,44 @@ final class KSyntaxParserGo: KSyntaxParser {
         }
 
         // 旧形式の8進整数も10進数字列として走査する（小数・虚数との区別）。
-        i = scanDigits(from: i, radix: radix)
-        if (radix == 10 || radix == 16), i < end, bytes[i] == FC.period {
-            i = scanDigits(from: i + 1, radix: radix)
+        i = scanDigits(i, radix)
+        if (radix == 10 || radix == 16), i < end, asciiAt(i) == FC.period {
+            i = scanDigits(i + 1, radix)
         }
 
         if i < end {
-            let exponent = bytes[i]
+            let exponent = asciiAt(i)
             let hasExponent = (radix == 10 && (exponent == 0x65 || exponent == 0x45))
                 || (radix == 16 && (exponent == 0x70 || exponent == 0x50))
             if hasExponent {
                 var j = i + 1
-                if j < end, bytes[j] == FC.plus || bytes[j] == FC.minus { j += 1 }
-                let exponentEnd = scanDigits(from: j, radix: 10)
+                if j < end, asciiAt(j) == FC.plus || asciiAt(j) == FC.minus { j += 1 }
+                let exponentEnd = scanDigits(j, 10)
                 if exponentEnd > j { i = exponentEnd }
             }
         }
         // 虚数の接尾辞 i。
-        if i < end, bytes[i] == 0x69 { i += 1 }
+        if i < end, asciiAt(i) == 0x69 { i += 1 }
         return i
+    }
+
+    private func matchesKeyword(in range: Range<Int>) -> Bool {
+        var lo = 0
+        var hi = _keywordTexts.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let comparison = storage.compare(range, with: _keywordTexts[mid]) else { return false }
+            if comparison == 0 { return true }
+            if comparison < 0 { hi = mid }
+            else { lo = mid + 1 }
+        }
+        return false
     }
 
     // MARK: - 字句解析
 
     // ブロックコメントと raw string だけが次の物理行に継続する。
-    private func parseLine(bytes: [UInt8], lineRange: Range<Int>, startState: KEndState,
+    private func parseLine(lineRange: Range<Int>, startState: KEndState,
                            structureEmit: (Range<Int>, KStructureToken) -> Void = { _, _ in },
                            emit: ((Range<Int>, KFunctionalColor) -> Void)?) -> KEndState {
         var state = startState
@@ -560,13 +605,9 @@ final class KSyntaxParserGo: KSyntaxParser {
 
         // Go のブロックコメントは入れ子にならない。
         func scanBlockComment(from index: Int) -> Int {
-            var j = index
-            while j + 1 < end {
-                if bytes[j] == FC.asterisk, bytes[j + 1] == FC.slash {
-                    state = .code
-                    return j + 2
-                }
-                j += 1
+            if let close = storage.find("*/", in: index..<end, direction: .forward) {
+                state = .code
+                return close.upperBound
             }
             state = .blockComment
             return end
@@ -574,13 +615,9 @@ final class KSyntaxParserGo: KSyntaxParser {
 
         // raw string 内ではバックスラッシュに特別な意味はない。
         func scanRawString(from index: Int) -> Int {
-            var j = index
-            while j < end {
-                if bytes[j] == FC.backtick {
-                    state = .code
-                    return j + 1
-                }
-                j += 1
+            if let close = storage.scan(in: index..<end, targets: [FC.backtick], escape: nil) {
+                state = .code
+                return close.index + 1
             }
             state = .rawString
             return end
@@ -588,17 +625,8 @@ final class KSyntaxParserGo: KSyntaxParser {
 
         // 通常の文字列・rune は行末で打ち切り、次行の着色を復旧する。
         func scanQuoted(from index: Int, quote: UInt8) -> Int {
-            var j = index + 1
-            while j < end {
-                if bytes[j] == FC.backSlash {
-                    j = min(j + 2, end)
-                } else if bytes[j] == quote {
-                    return j + 1
-                } else {
-                    j += 1
-                }
-            }
-            return end
+            storage.scan(in: (index + 1)..<end, targets: [quote],
+                         escape: FC.backSlash).map { $0.index + 1 } ?? end
         }
 
         while i < end {
@@ -617,13 +645,13 @@ final class KSyntaxParserGo: KSyntaxParser {
                 break
             }
 
-            let byte = bytes[i]
+            let byte = storage.ascii(at: i)
             if byte == FC.slash, i + 1 < end {
-                if bytes[i + 1] == FC.slash {
+                if storage.ascii(at: i + 1) == FC.slash {
                     emit?(i..<end, .comment)
                     return .code
                 }
-                if bytes[i + 1] == FC.asterisk {
+                if storage.ascii(at: i + 1) == FC.asterisk {
                     i = scanBlockComment(from: i + 2)
                     emit?(start..<i, .comment)
                     continue
@@ -637,38 +665,37 @@ final class KSyntaxParserGo: KSyntaxParser {
                 continue
             }
 
-            if byte == FC.doubleQuote || byte == FC.singleQuote {
-                i = scanQuoted(from: i, quote: byte)
+            if let quote = byte, quote == FC.doubleQuote || quote == FC.singleQuote {
+                i = scanQuoted(from: i, quote: quote)
                 structureEmit(start..<i, .literal)
                 emit?(start..<i, .string)
                 continue
             }
 
-            if byte.isAsciiDigit || (byte == FC.period && i + 1 < end && bytes[i + 1].isAsciiDigit) {
-                i = scanNumber(bytes: bytes, from: i, end: end)
+            if byte?.isAsciiDigit == true || (byte == FC.period && i + 1 < end &&
+                                              storage.ascii(at: i + 1)?.isAsciiDigit == true) {
+                i = scanNumber(in: i..<end)
                 structureEmit(start..<i, .literal)
                 emit?(start..<i, .number)
                 continue
             }
 
-            if byte.isIdentStartAZ_ {
-                i += 1
-                while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
-                let wordRange = start..<i
-                structureEmit(wordRange, .word)
-                // skeleton の代替文字による予約語の誤検出を防ぐ。
-                if emit != nil,
-                   storage.skeletonString.matches(words: keywords, in: wordRange),
-                   let original = storage[wordRange],
-                   original.allSatisfy({ ch in
-                       ch.unicodeScalars.count == 1 && (ch.unicodeScalars.first?.value ?? 128) < 128
-                   }) {
-                    emit?(wordRange, .keyword)
+            // 構造解析用の識別子走査は従来の範囲を維持し、非ASCIIも連続させる。
+            // 単語選択・補完では別途、Unicodeの文字種を確認する。
+            if byte?.isIdentStartAZ_ == true || byte == nil {
+                let wordRange = storage.skip(in: i..<end, allowed: _identifierBytes,
+                                             includeNonASCII: true, direction: .forward) ?? (i..<i)
+                if !wordRange.isEmpty {
+                    structureEmit(wordRange, .word)
+                    if emit != nil, matchesKeyword(in: wordRange) {
+                        emit?(wordRange, .keyword)
+                    }
+                    i = wordRange.upperBound
+                    continue
                 }
-                continue
             }
 
-            if byte != FC.space, byte != FC.tab, byte != FC.cr {
+            if let byte, byte != FC.space, byte != FC.tab, byte != FC.cr {
                 structureEmit(i..<(i + 1), .symbol)
             }
             i += 1
