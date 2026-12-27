@@ -75,6 +75,11 @@ struct KIndexedUndoTests {
               "Actual range delta: " + context)
 
         storage.undoManager.flushGrouping()
+        if source.utf8.elementsEqual(expected.utf8) {
+            check(!storage.undoManager.canUndo() && !storage.undoManager.canRedo(), "No-op creates no history: " + context)
+            storage.undoManager.resetUndoHistory()
+            return 5 + (expectedOld == nil ? 0 : 1) + (expectedNew == nil ? 0 : 1)
+        }
         let origin = ObjectIdentifier(storage)
         check(storage.undoManager.undo(origin: origin), "Undo failed: " + context)
         check(storage.lastOrigin == origin, "Undo origin: " + context)
@@ -151,6 +156,32 @@ struct KIndexedUndoTests {
         return 10
     }
 
+    // 同一内容の置換は保留中のグループにもRedo履歴にも影響させない。
+    static func testNoOp(directory: URL) throws -> Int {
+        let storage = try KTextStorage("é日本", directory: directory)
+        check(storage.replaceString(in: 0..<3, with: "é日本"), "Identical whole-document replacement")
+        check(!storage.undoManager.canUndo(), "No undo after identical replacement")
+        // SwiftのStringでは等価だが、UTF-8が違う置換は取り消せること。
+        check(storage.replaceString(in: 0..<1, with: "e\u{301}"), "Canonically equivalent byte edit")
+        storage.undoManager.flushGrouping()
+        check(storage.undoManager.canUndo(), "Byte change is undoable")
+        check(storage.undoManager.undo(), "Undo byte change")
+        let undone = try storage.string()
+        check(undone.utf8.elementsEqual("é日本".utf8), "Restore exact precomposed bytes")
+        check(storage.replaceString(in: 1..<1, with: ""), "Empty insertion after undo")
+        storage.undoManager.flushGrouping()
+        check(!storage.undoManager.canUndo() && storage.undoManager.canRedo(), "No-op preserves redo")
+        check(storage.undoManager.redo(), "Redo byte change")
+        let redone = try storage.string()
+        check(redone.utf8.elementsEqual("e\u{301}日本".utf8), "Restore exact decomposed bytes")
+        check(storage.replaceString(in: 0..<1, with: "e\u{301}"), "Identical replacement after redo")
+        storage.undoManager.flushGrouping()
+        check(storage.undoManager.undo(), "Undo original edit directly")
+        check(!storage.undoManager.canUndo() && storage.undoManager.canRedo(), "No additional undo group")
+        storage.undoManager.resetUndoHistory()
+        return 13
+    }
+
     static func main() throws {
         // 実アプリのUndoキャッシュは絶対に使用しない。
         let directory = FileManager.default.temporaryDirectory
@@ -189,8 +220,10 @@ struct KIndexedUndoTests {
         let largeCount = try KIndexedString(large).count
         checks += try verify(large, range: 0..<largeCount, with: String(repeating: "👩🏽‍💻", count: 2000),
                              directory: directory)
+        checks += try verify(large, range: 0..<largeCount, with: large, directory: directory)
         checks += try sequence(directory: directory)
         checks += try testFailedEdit(directory: directory)
-        print("All Stage 4a indexed undo tests passed. (\(checks) checks)")
+        checks += try testNoOp(directory: directory)
+        print("All Stage 6c indexed undo tests passed. (\(checks) checks)")
     }
 }

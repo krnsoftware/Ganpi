@@ -110,6 +110,10 @@ final class KUndoManager {
         // Undo/Redo実行中は履歴を積まない
         if _isPerformingUndoRedo { return }
 
+        // 内容が完全に同じ置換は履歴に加えない。Redoも無効化しない。
+        // Stringの正規化等価ではなく、実際のUTF-8と書記素範囲を比較する。
+        if oldRange == newRange && oldString.utf8.elementsEqual(newString.utf8) { return }
+
         // 新規編集が入る時点で Redo は無効。
         // Redo側にぶら下がる blob もここで明示的に破棄する。
         if !_redoStack.isEmpty {

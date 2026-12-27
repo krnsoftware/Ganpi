@@ -255,10 +255,14 @@ struct KIndexedStorageTests {
         check(info.coordinates.oldRange == edit.oldRange && info.coordinates.newRange == edit.newRange, "Notification edit ranges")
         check(info.deletedNewlineCount == deleted && info.insertedNewlineCount == inserted, "Notification LF counts")
         check(storage.parser.edits[0].0 == edit.oldRange && storage.parser.edits[0].1 == edit.newRange.count, "Parser edit")
-        check(storage.undo(), "Undo")
-        try verify(storage, source: source)
-        check(storage.redo(), "Redo")
-        try verify(storage, source: expected)
+        if sameBytes(source, expected) {
+            check(!storage.canUndo() && !storage.canRedo(), "No-op has no Undo/Redo history")
+        } else {
+            check(storage.undo(), "Undo")
+            try verify(storage, source: source)
+            check(storage.redo(), "Redo")
+            try verify(storage, source: expected)
+        }
         let notificationCount = observer.infos.count
         check(!storage.replaceString(in: -1..<0, with: "X"), "Reject invalid edit")
         check(observer.infos.count == notificationCount && sameBytes(storage.string, expected), "Failed edit is inert")
@@ -327,6 +331,32 @@ struct KIndexedStorageTests {
               "Undo and Redo carry the current initiating view")
         check(other.infos.map { $0.origin } == expected.map { Optional($0) },
               "Both observers receive the same editing origin")
+    }
+
+    // 初回の空入力、同一内容への置換、分割ビュー間のコピーとUndoを組み合わせる。
+    static func testNoOpUndo(_ storage: KTextStorage, observer: Observer) throws {
+        reset(storage, to: "abc", observer: observer)
+        let first = ObjectIdentifier(observer)
+        let other = Observer()
+        let second = ObjectIdentifier(other)
+        check(storage.replaceStringWithResult(in: 0..<0, with: "", origin: first) != nil, "Empty input")
+        check(storage.replaceStringWithResult(in: 0..<3, with: "abc", origin: second) != nil, "Identical replacement")
+        check(!storage.canUndo() && !storage.canRedo(), "Initial no-ops do not create history")
+        check(storage.replaceStringWithResult(in: 3..<3, with: "a", origin: first) != nil, "Copy in first view")
+        Thread.sleep(forTimeInterval: 0.35)
+        check(storage.replaceStringWithResult(in: 0..<0, with: "b", origin: second) != nil, "Copy in second view")
+        Thread.sleep(forTimeInterval: 0.35)
+        check(storage.replaceStringWithResult(in: 1..<2, with: "a", origin: second) != nil, "Identical replacement after copies")
+        check(storage.undo(origin: second), "Undo second copy")
+        check(storage.string == "abca", "Second copy reverted immediately")
+        check(storage.undo(origin: first), "Undo first copy")
+        check(storage.string == "abc", "First copy reverted immediately")
+        check(!storage.canUndo() && storage.canRedo(), "Exactly two undo groups after no-ops")
+        check(storage.replaceString(in: 0..<0, with: ""), "Empty edit after undo")
+        check(!storage.canUndo() && storage.canRedo(), "No-op keeps redo in real storage")
+        check(storage.redo(origin: first), "Redo first copy")
+        check(storage.redo(origin: second), "Redo second copy")
+        check(storage.string == "babca" && !storage.canRedo(), "Redo both copies")
     }
 
     // Foundationの実正規表現と実KTextStorageを組み合わせた回帰試験。
@@ -625,6 +655,7 @@ struct KIndexedStorageTests {
         try testEdit(storage, observer: observer, source: "\u{301}a\n字", range: 0..<4,
                      replacement: "    \u{301}a\n    字")
         try testSharedUndo(storage, observer: observer)
+        try testNoOpUndo(storage, observer: observer)
         try testSearch(storage, observer: observer)
         try testInputText(storage, observer: observer)
 
@@ -645,6 +676,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 6a indexed storage regression tests passed. (\(checks) checks)")
+        print("All Stage 6c indexed storage regression tests passed. (\(checks) checks)")
     }
 }
