@@ -757,8 +757,9 @@ final class KLines: CustomStringConvertible {
         var removedSoftLineRange = 0..<_lines.count
         
         if let info = info {
-            /// 削除前の range.lowerBound に属していた KLine を特定
-            guard let startSoftLine = lineAt(characterIndex: info.range.lowerBound) else { log("#03"); return }
+            let coordinates = info.coordinates
+            /// 削除前の実変更範囲の先頭に属していた KLine を特定
+            guard let startSoftLine = lineAt(characterIndex: coordinates.oldRange.lowerBound) else { log("#03"); return }
             
             /// その行の hardLineIndex を取得
             let startHardLineIndex = startSoftLine.hardLineIndex
@@ -785,8 +786,8 @@ final class KLines: CustomStringConvertible {
             let endIndex = lastHardLineStartIndex + softCount
             removedSoftLineRange = startHardLineArrayIndex..<endIndex
             
-            let startIndex = info.range.lowerBound
-            let endIndexOfInsertion = startIndex + info.insertedCount
+            let startIndex = coordinates.newRange.lowerBound
+            let endIndexOfInsertion = coordinates.newRange.upperBound
 
             // 編集後の物理行の範囲をKTextStorageの行インデックスから取得する。
             let firstLine = textStorageRef.lineIndex(at: startIndex)
@@ -798,7 +799,7 @@ final class KLines: CustomStringConvertible {
 
             DispatchQueue.concurrentPerform(iterations: _lines.count - removedSoftLineRange.upperBound) { i in
                 let line = _lines[removedSoftLineRange.upperBound + i]
-                line.shiftRange(by: info.insertedCount - info.range.count)
+                line.shiftRange(by: coordinates.delta)
                 line.shiftHardLineIndex(by: info.insertedNewlineCount - info.deletedNewlineCount)
             }
         }

@@ -252,7 +252,7 @@ struct KIndexedStorageTests {
         let info = observer.infos[0]
         check(info.origin == origin && result.origin == origin, "Edit origin")
         check(info.coordinates.insertedRange == result.coordinates.insertedRange, "Returned edit coordinates")
-        check(info.range == edit.oldRange && info.insertedCount == edit.newRange.count, "Notification edit range")
+        check(info.coordinates.oldRange == edit.oldRange && info.coordinates.newRange == edit.newRange, "Notification edit ranges")
         check(info.deletedNewlineCount == deleted && info.insertedNewlineCount == inserted, "Notification LF counts")
         check(storage.parser.edits[0].0 == edit.oldRange && storage.parser.edits[0].1 == edit.newRange.count, "Parser edit")
         check(storage.undo(), "Undo")
@@ -645,6 +645,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 5c-2 indexed IME and storage tests passed. (\(checks) checks)")
+        print("All Stage 6a indexed storage regression tests passed. (\(checks) checks)")
     }
 }

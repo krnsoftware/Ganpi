@@ -17,10 +17,6 @@ struct KStorageModifiedInfo {
     let insertedNewlineCount: Int
     // 編集を指示したビューの識別子。ストレージはビューを所有しない。
     let origin: ObjectIdentifier?
-
-    // 既存のレイアウト・パーサー向けの実変更範囲。
-    var range: Range<Int> { coordinates.oldRange }
-    var insertedCount: Int { coordinates.newRange.count }
 }
 
 enum KStorageModified {

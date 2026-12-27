@@ -2,6 +2,7 @@
 
 Stage 2b–3b tests used a Character-array/KSkeletonString model of the original storage
 and compared individual subsystems before the storage replacement. For reproducing those tests,
+compile `Tests/Fixtures/KSkeletonString.swift` instead of the original app source, and
 use `Tests/Fixtures/LegacyStorageScanning.swift` in place of the removed
 `Ganpi/TextView/TextStorage/KTextStorage+Scanning.swift`. The Go/Swift and completion
 tests that use the historical array-based snapshot should also compile
