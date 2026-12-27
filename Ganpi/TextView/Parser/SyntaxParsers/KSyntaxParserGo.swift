@@ -211,7 +211,8 @@ final class KSyntaxParserGo: KSyntaxParser {
 
         func isPart(at position: Int) -> Bool {
             if let byte = snapshot.ascii(at: position) { return byte.isIdentPartAZ09_ }
-            return Self.isIdentifierCharacter(snapshot.character(at: position), atStart: false)
+            guard let character = snapshot.character(at: position) else { return false }
+            return Self.isIdentifierCharacter(character, atStart: false)
         }
 
         while i < snapshot.count {

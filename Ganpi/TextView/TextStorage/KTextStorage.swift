@@ -30,7 +30,7 @@ enum KDirection: Int {
     case backward = -1
 }
 
-/// ストレージ上の範囲をゼロコピーで等価判定するためのキー。
+/// ストレージ上の範囲を等価判定するためのキー。
 struct TextRangeRef: Hashable {
     unowned let storage: KTextStorageReadable
     let range: Range<Int>
@@ -52,7 +52,7 @@ struct TextRangeRef: Hashable {
         #endif
         // 早期棄却
         if lhs._cachedHash != rhs._cachedHash { return false }
-        // ゼロコピー等価判定（最終確認）
+        // 等価判定（最終確認）
         return lhs.storage.equals(lhs.range, rhs.range)
     }
 }
@@ -100,6 +100,7 @@ protocol KTextStorageReadable: KTextStorageCommon {
     func string(in range:Range<Int>) -> String
     func stringIfValid(in range: Range<Int>) -> String?
     func completionSnapshot() -> KCompletionSnapshot
+    func utf16Boundaries(in range: Range<Int>) -> [Int]?
 
     // 文字単位の検索・比較・字句走査。Skeletonの表現には依存しない。
     func ascii(at index: Int) -> UInt8?
@@ -175,10 +176,10 @@ final class KTextStorage: KTextStorageProtocol {
     // MARK: - Properties
     
     // data.
-    private var _characters: [Character] = []
+    // 空のストレージを生成できなければ文書自体を開始できない。
+    private let _indexed: KIndexedString = try! KIndexedString()
     private var _observers: [KObserverEntry] = []
     private lazy var _parser: KSyntaxParser = KSyntaxParserPlain(storage: self)
-    private var _skeletonString: KSkeletonString = .init()
     
     // separators to estimate the word boundary.
     var caretWordSeparators: [UInt8] = [
@@ -205,16 +206,17 @@ final class KTextStorage: KTextStorageProtocol {
     private var _string: String?
     
     // for undo.
-    private lazy var _undoManager: KUndoManager = .init(with: self)
+    private let _undoBlobDirectory: URL?
+    private lazy var _undoManager: KUndoManager = .init(with: self, blobDirectory: _undoBlobDirectory)
     
     // MARK: - Public API
     
-    var count: Int { _characters.count }
+    var count: Int { _indexed.count }
     
     var string: String {
         get {
             if let cached = _string { return cached }
-            let newString = String(_characters)
+            let newString = string(in: 0..<count)
             _string = newString
             return newString
         }
@@ -223,17 +225,12 @@ final class KTextStorage: KTextStorageProtocol {
         }
     }
     
-    // 現行実体を使うKTextStorage+Scanningの内部実装用。読み取りプロトコルには公開しない。
-    var skeletonString: KSkeletonString {
-        get { _skeletonString }
-    }
-    
     var baseFont: NSFont {
         get { _baseFont }
         set {
             _baseFont = newValue
             resetCaches()
-            notifyColoringChanged(in: 0..<_characters.count)
+            notifyColoringChanged(in: 0..<count)
         }
     }
     
@@ -242,7 +239,7 @@ final class KTextStorage: KTextStorageProtocol {
         set {
             _baseFont = _baseFont.withSize(newValue)
             resetCaches()
-            notifyColoringChanged(in: 0..<_characters.count)
+            notifyColoringChanged(in: 0..<count)
         }
     }
     
@@ -304,16 +301,20 @@ final class KTextStorage: KTextStorageProtocol {
     }
     
     
-    // 現行実体の走査処理用。読み取りプロトコルには公開しない。
-    var characterSlice: ArraySlice<Character> {
-        _characters[_characters.indices]
+    // メインスレッドで独立した読取り専用スナップショットを生成する。
+    func completionSnapshot() -> KCompletionSnapshot {
+        do {
+            return try KCompletionSnapshot(copyOf: _indexed)
+        } catch {
+            log("Could not clone completion snapshot: \(error)", from: self)
+            return .empty
+        }
     }
 
-    // メインスレッドで取得し、編集後も内容が変わらないスナップショット。
-    func completionSnapshot() -> KCompletionSnapshot {
-        KCompletionSnapshot(characters: characterSlice)
+    func utf16Boundaries(in range: Range<Int>) -> [Int]? {
+        try? _indexed.utf16Boundaries(in: range)
     }
-    
+
     var invisibleCharacters: KInvisibleCharacters? {
         if let invisibleCharacters = _invisibleCharacters {
             return invisibleCharacters
@@ -331,7 +332,14 @@ final class KTextStorage: KTextStorageProtocol {
     // 改行位置のインデックス。必要時に生成し、文字列の編集時に破棄する。
     var newlineIndices: [Int] {
         if let cache = _newlineCache { return cache }
-        let result = _skeletonString.indices(of: FC.lf)
+        var result: [Int] = []
+        var start = 0
+        let targets = [FC.lf]
+        let end = count
+        while start < end, let match = scan(in: start..<end, targets: targets, escape: nil) {
+            result.append(match.index)
+            start = match.index + 1
+        }
         _newlineCache = result
         return result
     }
@@ -373,116 +381,140 @@ final class KTextStorage: KTextStorageProtocol {
     }
     
     
-    init() {
-        
+    init(undoBlobDirectory: URL? = nil) {
+        _undoBlobDirectory = undoBlobDirectory
     }
     
     // 最終的に全ての文字列の変更はこのメソッドを通じて行う。
     @discardableResult
-    private func replaceCharacters(in range: Range<Int>, with newCharacters: [Character]) -> Bool {
-        guard range.lowerBound >= 0,
-              range.upperBound <= _characters.count,
-              range.lowerBound <= range.upperBound else {
+    func replaceString(in range: Range<Int>, with newString: String) -> Bool {
+        guard range.lowerBound >= 0, range.upperBound <= count else { return false }
+
+        // deleteBufferは実際の削除指示の範囲。Undoのため拡張された範囲とは区別する。
+        let delegate = !_undoManager.isPerformingUndoRedo && range.count >= 2
+            ? NSApp?.delegate as? AppDelegate : nil
+        let deletedString: String?
+        let edit: KIndexedString.EditResult
+        do {
+            if delegate == nil {
+                deletedString = nil
+            } else {
+                deletedString = try _indexed.string(in: range)
+            }
+            edit = try _indexed.replace(in: range, with: newString)
+        } catch {
+            log("Replace failed: \(error)", from: self)
             return false
         }
-        
-        let oldCharacters = Array(_characters[range])
-        
-        // 通常編集時の削除文字列を deleteBuffer に保存する。
-        // Undo/Redo 実行中の置換では保存しない。
-        if !_undoManager.isPerformingUndoRedo,
-           !range.isEmpty,
-           oldCharacters.count >= 2,
-           let delegate = (NSApp.delegate as? AppDelegate) {
-            delegate.deleteBuffer = String(oldCharacters)
+
+        // replace成功後の実範囲の読取りは有効であることがC APIの契約。
+        // ここで失敗して編集前の状態であるかのようにfalseを返してはいけない。
+        guard let actualNewString = try? _indexed.string(in: edit.newRange) else {
+            preconditionFailure("Invalid edit result from libkindstring.")
         }
-        
-        // undo registering.
-        _undoManager.register(
-            oldRange: range,
-            newRange: range.lowerBound..<(range.lowerBound + newCharacters.count),
-            oldString: String(oldCharacters),
-            newString: String(newCharacters)
-        )
-        
-        // 改行の数が旧テキストと新テキストで異なれば _hardLineCount が変化する。
-        let oldReturnCount = oldCharacters.filter { $0 == "\n" }.count
-        let newReturnCount = newCharacters.filter { $0 == "\n" }.count
-        if oldReturnCount != newReturnCount {
-            _hardLineCount = nil
-        }
+        if let deletedString { delegate?.deleteBuffer = deletedString }
+
+        _undoManager.register(oldRange: edit.oldRange, newRange: edit.newRange,
+                              oldString: edit.oldString, newString: actualNewString)
+
+        let oldReturnCount = Self.newlineCount(in: edit.oldString)
+        let newReturnCount = Self.newlineCount(in: actualNewString)
+        if oldReturnCount != newReturnCount { _hardLineCount = nil }
         _paragraphs = nil
         _string = nil
-        
-        // replacement.
-        _characters.replaceSubrange(range, with: newCharacters)
-        _skeletonString.replaceCharacters(range, with: newCharacters)
         _newlineCache = nil
-        
-        // 構文カラーリングのパーサーに通す。
-        _parser.noteEdit(oldRange: range, newCount: newCharacters.count)
-        
-        // notification.
-        notifyObservers(
-            .textChanged(
-                info: .init(
-                    range: range,
-                    insertedCount: newCharacters.count,
-                    deletedNewlineCount: oldReturnCount,
-                    insertedNewlineCount: newReturnCount
-                )
-            )
-        )
-        
+
+        _parser.noteEdit(oldRange: edit.oldRange, newCount: edit.newRange.count)
+
+        notifyObservers(.textChanged(info: .init(
+            range: edit.oldRange,
+            insertedCount: edit.newRange.count,
+            deletedNewlineCount: oldReturnCount,
+            insertedNewlineCount: newReturnCount
+        )))
         return true
     }
-    
-    @discardableResult
-    func replaceString(in range: Range<Int>, with newString: String) -> Bool {
-        replaceCharacters(in: range, with: Array(newString))
+
+    // LF単体だけを改行として扱う従来の規約。CRLFは1クラスタだが対象外。
+    // 実変更範囲は書記素境界に揃っているので、その内部のUTF-8で判定できる。
+    private static func newlineCount(in string: String) -> Int {
+        var result = 0
+        var previous: UInt8? = nil
+        for byte in string.utf8 {
+            if byte == FC.lf, previous != FC.cr { result += 1 }
+            previous = byte
+        }
+        return result
     }
-    
+
     @discardableResult
     func insertCharacter(_ newCharacter: Character, at index: Int) -> Bool {
-        replaceCharacters(in: index..<index, with: [newCharacter])
+        replaceString(in: index..<index, with: String(newCharacter))
     }
-    
+
     @discardableResult
     func insertString(_ newString: String, at index: Int) -> Bool {
         replaceString(in: index..<index, with: newString)
     }
-    
+
     @discardableResult
     func deleteCharacters(in range: Range<Int>) -> Bool {
-        replaceCharacters(in: range, with: [])
+        replaceString(in: range, with: "")
     }
-    
-    // 現行実体では、連結して再分割せずに隣接する2つの文字を交換する。
+
+    // UTF-8の内容を交換し、隣接部分も含めてlibkindstringで再分割する。
     @discardableResult
     func swapAdjacentCharacters(at index: Int) -> Bool {
-        guard index >= 0, index < count - 1 else { return false }
-        return replaceCharacters(in: index..<(index + 2),
-                                 with: [_characters[index + 1], _characters[index]])
+        guard index >= 0, index < count - 1,
+              let first = stringIfValid(in: index..<(index + 1)),
+              let second = stringIfValid(in: (index + 1)..<(index + 2)) else { return false }
+        return replaceString(in: index..<(index + 2), with: second + first)
     }
 
     subscript(index: Int) -> Character? {
-        guard index >= 0, index < _characters.count else { return nil }
-        return _characters[index]
+        _indexed.character(at: index)
     }
-    
+
     // 範囲をクランプせず、範囲外ならnilを返す。
     func stringIfValid(in range: Range<Int>) -> String? {
-        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
-        return string(in: range)
+        try? _indexed.string(in: range)
     }
-    
-    func string(in range:Range<Int>) -> String {
-        let clampedRange = range.clamped(to: 0..<_characters.count)
-        return String(_characters[clampedRange])
+
+    func string(in range: Range<Int>) -> String {
+        let clampedRange = range.clamped(to: 0..<count)
+        guard let result = stringIfValid(in: clampedRange) else {
+            log("Could not read text.", from: self)
+            return ""
+        }
+        return result
     }
-    
-    
-    
+
+    // MARK: - 検索・字句走査
+
+    func ascii(at index: Int) -> UInt8? {
+        try? _indexed.ascii(at: index)
+    }
+
+    func find(_ needle: String, in range: Range<Int>, direction: KDirection) -> Range<Int>? {
+        try? _indexed.find(needle, in: range, direction: direction == .forward ? .forward : .backward)
+    }
+
+    func compare(_ range: Range<Int>, with string: String) -> Int? {
+        try? _indexed.compare(range, with: string)
+    }
+
+    func scan(in range: Range<Int>, targets: [UInt8], escape: UInt8?) -> (index: Int, ascii: UInt8)? {
+        guard let result = try? _indexed.scan(in: range, targets: targets, escape: escape) else { return nil }
+        return (result.index, result.ascii)
+    }
+
+    func skip(in range: Range<Int>, allowed: [UInt8], includeNonASCII: Bool,
+              direction: KDirection) -> Range<Int>? {
+        try? _indexed.skip(in: range, allowed: allowed, includeNonASCII: includeNonASCII,
+                           direction: direction == .forward ? .forward : .backward)
+    }
+
+
     // MARK: - Undo functions
     
     @discardableResult
@@ -645,22 +677,22 @@ final class KTextStorage: KTextStorageProtocol {
     func attributedString(for range: Range<Int>,
                           tabWidth: Int? = nil,
                           withoutColors: Bool = false) -> NSAttributedString? {
-        // 1) Character slice
-        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
-        let slice = _characters[range]
-
-        // 2) 描画用バッファを作る。行頭の連続タブのみ残し、以降のタブをspaceに置換する。
-        var buffer: [Character] = []
-        buffer.reserveCapacity(slice.count)
-
-        var leadingTabsDone = false
-        for ch in slice {
-            if ch == "\t" {
-                buffer.append(leadingTabsDone ? " " : ch)
-            } else {
-                leadingTabsDone = true
-                buffer.append(ch)
+        // 文字列を再分割せず、描画用の単独ASCIIタブだけをスペースに置換する。
+        guard let source = stringIfValid(in: range) else { return nil }
+        let fullString: String
+        if source.utf8.contains(FC.tab) {
+            var bytes = Array(source.utf8)
+            var leadingTabsDone = false
+            for i in bytes.indices {
+                if bytes[i] == FC.tab {
+                    if leadingTabsDone { bytes[i] = FC.space }
+                } else {
+                    leadingTabsDone = true
+                }
             }
+            fullString = String(decoding: bytes, as: UTF8.self)
+        } else {
+            fullString = source
         }
 
         // 3) Base attributes (font + default color + optional paragraph style)
@@ -679,7 +711,6 @@ final class KTextStorage: KTextStorageProtocol {
         }
         
         // 4) Build attributed string with base attributes
-        let fullString = String(buffer)
         let mas = NSMutableAttributedString(string: fullString, attributes: baseAttrs)
         
         // 5) Fast path: skip coloring entirely when requested (CTLine bootstrap, etc.)
@@ -692,16 +723,18 @@ final class KTextStorage: KTextStorageProtocol {
         let spans = _parser.attributes(in: range, tabWidth: tabWidth ?? 0)
         guard !spans.isEmpty else { return mas }
         
+        // タブとスペースは同じUTF-16長。元のストレージの書記素境界を保持する。
+        guard let boundaries = try? _indexed.utf16Boundaries(in: range, source: source) else { return nil }
+
         @inline(__always)
         func nsRangeClipped(_ span: Range<Int>) -> NSRange? {
             let localLower = max(span.lowerBound - range.lowerBound, 0)
-            let localUpper = min(span.upperBound - range.lowerBound, fullString.count)
+            let localUpper = min(span.upperBound - range.lowerBound, range.count)
             guard localUpper > localLower else { return nil }
-            let s = fullString.index(fullString.startIndex, offsetBy: localLower)
-            let e = fullString.index(fullString.startIndex, offsetBy: localUpper)
-            return NSRange(s..<e, in: fullString)
+            let start = boundaries[localLower]
+            return NSRange(location: start, length: boundaries[localUpper] - start)
         }
-        
+
         var applied = 0
         for s in spans {
             if let r = nsRangeClipped(s.range) {
@@ -751,57 +784,28 @@ final class KTextStorage: KTextStorageProtocol {
     
     // MARK: - Range Comparison
 
-    /// 指定された2つの範囲の内容が完全に等しいかを判定する。
-    /// [Character]の直接比較で、String生成を行わない。
+    /// 完全一致検索とは異なり、従来の正規化等価を維持する。
     func equals(_ rangeA: Range<Int>, _ rangeB: Range<Int>) -> Bool {
-        // 範囲の長さが異なる場合は即不一致
-        if rangeA.count != rangeB.count {
-            return false
-        }
-
-        // 空範囲は一致とみなす
-        if rangeA.isEmpty {
-            return true
-        }
-
-        // 範囲外アクセス防止
-        if rangeA.lowerBound < 0 || rangeB.lowerBound < 0 ||
-           rangeA.upperBound > count || rangeB.upperBound > count {
-            log("equals: out of range.", from: self)
-            return false
-        }
-
-        // [Character]を直接比較
-        let len = rangeA.count
-        for i in 0..<len {
-            if _characters[rangeA.lowerBound + i] != _characters[rangeB.lowerBound + i] {
-                return false
-            }
-        }
-
-        return true
+        guard rangeA.count == rangeB.count else { return false }
+        if rangeA.isEmpty { return true }
+        guard rangeA.lowerBound >= 0, rangeB.lowerBound >= 0,
+              rangeA.upperBound <= count, rangeB.upperBound <= count else { return false }
+        if (try? _indexed.compare(rangeA, with: _indexed, in: rangeB)) == 0 { return true }
+        guard let lhs = stringIfValid(in: rangeA), let rhs = stringIfValid(in: rangeB) else { return false }
+        return lhs == rhs
     }
-    
-    
-    func hash(of range: Range<Int>) -> Int {
-        // 範囲チェック
-        if range.lowerBound < 0 || range.upperBound > count {
-            log("hash(of:): out of range.", from: self)
-            return 0
-        }
-        if range.isEmpty { return 0 }  // 空行は一定値
 
+    func hash(of range: Range<Int>) -> Int {
+        guard range.lowerBound >= 0, range.upperBound <= count, !range.isEmpty,
+              let text = stringIfValid(in: range) else { return 0 }
+        // StringのHashableは正規化等価と整合する。
         var hasher = Hasher()
-        var i = range.lowerBound
-        // Character は Hashable。コピーせずに combine できる
-        while i < range.upperBound {
-            hasher.combine(_characters[i])
-            i += 1
-        }
+        hasher.combine(range.count)
+        hasher.combine(text)
         return hasher.finalize()
     }
-    
-    
+
+
     // MARK: - Private
 
     // 通知：同期。死んだ参照はついでに掃除。
@@ -856,14 +860,11 @@ final class KTextStorage: KTextStorageProtocol {
         let n = count
         if n == 0 { return nil }
         
-        let chars = characterSlice
-        let base  = chars.startIndex
-        
         // 末尾クリックは末尾-1を観察
         var i = max(0, min(index, n))
         if i == n { i = max(0, n - 1) }
         
-        let pivot = chars[base + i]
+        guard let pivot = self[i] else { return nil }
         
         // クリックが長音そのもの → その1文字だけ
         if pivot.isKanaProlong { return i..<(i + 1) }
@@ -880,122 +881,51 @@ final class KTextStorage: KTextStorageProtocol {
         }
         
         var lo = i
-        while lo > 0, matchesPivotScript(chars[base + lo - 1]) { lo -= 1 }
+        while lo > 0, let ch = self[lo - 1], matchesPivotScript(ch) { lo -= 1 }
         
         var hi = i + 1
-        while hi < n, matchesPivotScript(chars[base + hi]) { hi += 1 }
+        while hi < n, let ch = self[hi], matchesPivotScript(ch) { hi += 1 }
         
         return lo..<hi
+    }
+
+    private static let _identifierBytes: [UInt8] = (0..<128).map { UInt8($0) }.filter {
+        $0.isIdentPartAZ09_
+    }
+
+    private static let _symbolBytes: [UInt8] = (0..<128).map { UInt8($0) }.filter {
+        $0 != FC.space && $0 != FC.tab && $0 != FC.lf && !$0.isIdentPartAZ09_
     }
 
     // ASCII 識別子（[A-Za-z0-9_]+）。該当しないなら nil を返す。
-    @inline(__always)
     func asciiIdentifierRange(at index: Int) -> Range<Int>? {
-        let n = count
-        if n == 0 { return nil }
-        if index < 0 || index > n { return nil }
-
-        let chars = characterSlice
-        let base = chars.startIndex
-
-        @inline(__always)
-        func isAsciiIdent(_ ch: Character) -> Bool {
-            guard ch.unicodeScalars.allSatisfy({ $0.value <= 0x7F }) else { return false }
-            if let u = ch.unicodeScalars.first?.value {
-                return (0x30...0x39).contains(u) || (0x41...0x5A).contains(u) ||
-                       (0x61...0x7A).contains(u) || u == 0x5F
-            }
-            return false
-        }
-
-        var p: Int? = nil
-
-        if index < n, isAsciiIdent(chars[base + index]) {
-            p = index
-        } else if index > 0, isAsciiIdent(chars[base + index - 1]) {
-            p = index - 1
-        }
-        guard let pos = p else { return nil }
-
-        var lo = pos
-        while lo > 0, isAsciiIdent(chars[base + lo - 1]) { lo -= 1 }
-
-        var hi = pos + 1
-        while hi < n, isAsciiIdent(chars[base + hi]) { hi += 1 }
-
-        return lo..<hi
+        asciiRunRange(at: index, allowed: Self._identifierBytes)
     }
-    
-    // ASCII 記号の連続を返す。
-    // 空白・タブ・改行・ASCII識別子以外の ASCII 文字を、記号クラスタとして扱う。
-    @inline(__always)
+
+    // 空白・タブ・改行・ASCII識別子以外のASCII文字の連続。
     func asciiSymbolClusterRange(at index: Int) -> Range<Int>? {
-        let n = count
-        if n == 0 { return nil }
-        if index < 0 || index > n { return nil }
-
-        let chars = characterSlice
-        let base = chars.startIndex
-
-        @inline(__always)
-        func isAsciiIdentifier(_ ch: Character) -> Bool {
-            guard ch.unicodeScalars.count == 1,
-                  let scalar = ch.unicodeScalars.first,
-                  scalar.value <= 0x7F else {
-                return false
-            }
-
-            let value = scalar.value
-            return (0x30...0x39).contains(value) ||
-                   (0x41...0x5A).contains(value) ||
-                   (0x61...0x7A).contains(value) ||
-                   value == 0x5F
-        }
-
-        @inline(__always)
-        func isAsciiSymbol(_ ch: Character) -> Bool {
-            guard ch.unicodeScalars.count == 1,
-                  let scalar = ch.unicodeScalars.first,
-                  scalar.value <= 0x7F else {
-                return false
-            }
-
-            let value = UInt8(scalar.value)
-
-            if value == FC.space || value == FC.tab || value == FC.lf {
-                return false
-            }
-
-            if isAsciiIdentifier(ch) {
-                return false
-            }
-
-            return true
-        }
-
-        var pivotIndex: Int? = nil
-
-        if index < n, isAsciiSymbol(chars[base + index]) {
-            pivotIndex = index
-        } else if index > 0, isAsciiSymbol(chars[base + index - 1]) {
-            pivotIndex = index - 1
-        }
-
-        guard let pivotIndex else { return nil }
-
-        var lowerBound = pivotIndex
-        while lowerBound > 0, isAsciiSymbol(chars[base + lowerBound - 1]) {
-            lowerBound -= 1
-        }
-
-        var upperBound = pivotIndex + 1
-        while upperBound < n, isAsciiSymbol(chars[base + upperBound]) {
-            upperBound += 1
-        }
-
-        return lowerBound..<upperBound
+        asciiRunRange(at: index, allowed: Self._symbolBytes)
     }
-    
+
+    private func asciiRunRange(at index: Int, allowed: [UInt8]) -> Range<Int>? {
+        let n = count
+        guard index >= 0, index <= n, n > 0 else { return nil }
+        func matches(_ position: Int) -> Bool {
+            ascii(at: position).map { allowed.contains($0) } ?? false
+        }
+        let pivot: Int
+        if index < n, matches(index) {
+            pivot = index
+        } else if index > 0, matches(index - 1) {
+            pivot = index - 1
+        } else {
+            return nil
+        }
+        let lower = skip(in: 0..<pivot, allowed: allowed, includeNonASCII: false,
+                         direction: .backward)?.lowerBound ?? pivot
+        let upper = skip(in: (pivot + 1)..<n, allowed: allowed, includeNonASCII: false,
+                         direction: .forward)?.upperBound ?? (pivot + 1)
+        return lower..<upper
+    }
+
 }
-
-

@@ -7,6 +7,7 @@ final class KTextStorage {
     private let _blobDirectory: URL
     lazy var undoManager = KUndoManager(with: self, blobDirectory: _blobDirectory)
     private(set) var lastEdit: KIndexedString.EditResult?
+    var rejectNextEdit = false
 
     init(_ source: String, directory: URL) throws {
         _indexed = try KIndexedString(source)
@@ -25,6 +26,10 @@ final class KTextStorage {
 
     @discardableResult
     func replaceString(in range: Range<Int>, with replacement: String) -> Bool {
+        if rejectNextEdit {
+            rejectNextEdit = false
+            return false
+        }
         do {
             let edit = try _indexed.replace(in: range, with: replacement)
             let actualNewString = try _indexed.string(in: edit.newRange)
@@ -118,6 +123,29 @@ struct KIndexedUndoTests {
         return edits.count + undoneGroups * 2 + redoneGroups * 2 + 3
     }
 
+    // Cの失敗と同じfalseを注入し、履歴が誤って進まないことを確認する。
+    static func testFailedEdit(directory: URL) throws -> Int {
+        let storage = try KTextStorage("a", directory: directory)
+        check(storage.replaceString(in: 1..<1, with: "b"), "Initial edit")
+        storage.undoManager.flushGrouping()
+        storage.rejectNextEdit = true
+        check(!storage.undoManager.undo(), "Failed undo")
+        let afterFailedUndo = try storage.string()
+        check(afterFailedUndo == "ab", "Failed undo preserves text")
+        check(storage.undoManager.canUndo() && !storage.undoManager.canRedo(), "Failed undo preserves history")
+        check(storage.undoManager.undo(), "Retry undo")
+        storage.rejectNextEdit = true
+        check(!storage.undoManager.redo(), "Failed redo")
+        let afterFailedRedo = try storage.string()
+        check(afterFailedRedo == "a", "Failed redo preserves text")
+        check(!storage.undoManager.canUndo() && storage.undoManager.canRedo(), "Failed redo preserves history")
+        check(storage.undoManager.redo(), "Retry redo")
+        let restored = try storage.string()
+        check(restored == "ab", "Retry redo restores text")
+        storage.undoManager.resetUndoHistory()
+        return 10
+    }
+
     static func main() throws {
         // 実アプリのUndoキャッシュは絶対に使用しない。
         let directory = FileManager.default.temporaryDirectory
@@ -157,6 +185,7 @@ struct KIndexedUndoTests {
         checks += try verify(large, range: 0..<largeCount, with: String(repeating: "👩🏽‍💻", count: 2000),
                              directory: directory)
         checks += try sequence(directory: directory)
+        checks += try testFailedEdit(directory: directory)
         print("All Stage 4a indexed undo tests passed. (\(checks) checks)")
     }
 }

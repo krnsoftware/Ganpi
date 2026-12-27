@@ -192,9 +192,18 @@ final class KUndoManager {
 
         // 取り消しは編集後の実際の範囲を逆順で適用する。
         // String.countからの再計算は行わない。
-        for unit in group.units.reversed() {
+        for i in group.units.indices.reversed() {
+            let unit = group.units[i]
             let oldStr = unit.oldPayload.resolvedString(using: _blobStore)
-            _ = storage.replaceString(in: unit.newRange, with: oldStr)
+            guard storage.replaceString(in: unit.newRange, with: oldStr) else {
+                // 一部だけ成功した場合も履歴を実際の文書の状態に合わせる。
+                let applied = KUndoGroup()
+                applied.units = Array(group.units[(i + 1)...])
+                group.units.removeSubrange((i + 1)..<group.units.count)
+                _undoStack.append(group)
+                if !applied.units.isEmpty { _redoStack.append(applied) }
+                return false
+            }
         }
 
         // Redo用に積み替え
@@ -220,9 +229,17 @@ final class KUndoManager {
         let group = _redoStack.removeLast()
 
         // やり直しは記録順で適用
-        for unit in group.units {
+        for i in group.units.indices {
+            let unit = group.units[i]
             let newStr = unit.newPayload.resolvedString(using: _blobStore)
-            _ = storage.replaceString(in: unit.oldRange, with: newStr)
+            guard storage.replaceString(in: unit.oldRange, with: newStr) else {
+                let applied = KUndoGroup()
+                applied.units = Array(group.units[..<i])
+                group.units.removeSubrange(0..<i)
+                _redoStack.append(group)
+                if !applied.units.isEmpty { _undoStack.append(applied) }
+                return false
+            }
         }
 
         _undoStack.append(group)

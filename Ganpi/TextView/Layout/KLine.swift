@@ -142,12 +142,8 @@ class KLine: CustomStringConvertible {
             var index = 0
 
             for i in range.lowerBound..<range.upperBound {
-                guard let char = textStorageRef[i] else {
-                    log("textStorageRef[\(i)] is nil.")
-                    return
-                }
-
-                if let placeholderLine = layoutManager.invisibleCharacterLine(for: char) {
+                if let char = textStorageRef[i],
+                   let placeholderLine = layoutManager.invisibleCharacterLine(for: char) {
                     let x0 = _cachedOffsets[index]
                     let x1 = (index + 1 < _cachedOffsets.count)
                         ? _cachedOffsets[index + 1] : x0
@@ -187,7 +183,7 @@ class KLine: CustomStringConvertible {
 
     
     // 長大行は全文字の位置を計算せず、折返し境界だけを二分探索する。
-    // 各境界は従来どおり Character 単位とし、Core Text で位置を求める。
+    // 各境界はストレージの書記素単位とし、Core Text で位置を求める。
     // 左から右への横書きを前提とする。
     func wrapBreakIndices(firstWidth: CGFloat, followingWidth: CGFloat) -> [Int]? {
         guard let textStorageRef = _textStorageRef, let layoutManager = _layoutManager else { return nil }
@@ -198,18 +194,10 @@ class KLine: CustomStringConvertible {
 
         let ctLine = CTLineCreateWithAttributedString(attrString)
 
-        var utf16Boundaries: [Int] = [0]
-        utf16Boundaries.reserveCapacity(range.count + 1)
-        var utf16Position = 0
-        for ch in attrString.string {
-            utf16Position &+= ch.utf16.count
-            utf16Boundaries.append(utf16Position)
-        }
-
-        // Character 数が変化した場合は旧方式に戻す。
-        guard utf16Boundaries.count == range.count + 1 else {
-            return nil
-        }
+        // ストレージの実際の書記素境界をCore TextのUTF-16座標へ変換する。
+        guard let utf16Boundaries = textStorageRef.utf16Boundaries(in: range),
+              utf16Boundaries.count == range.count + 1,
+              utf16Boundaries.last == attrString.length else { return nil }
 
         let lastBoundaryIndex = utf16Boundaries.count - 1
         var nextSearchIndex = 0
@@ -321,23 +309,12 @@ class KLine: CustomStringConvertible {
         // CTLineから文字のoffsetを算出してcacheを入れ替える。
         if !_widthAndOffsetsFixed {
 
-            let s = attrString.string
-
-            var offsets: [CGFloat] = []
-            offsets.reserveCapacity(s.count + 1)
-
-            // 先頭境界
-            var u16Pos = 0
-            offsets.append(CTLineGetOffsetForStringIndex(ctLine, 0, nil))
-
-            // 各 Character の UTF-16 長を足し込みながら境界 x を取得
-            for ch in s {
-                u16Pos &+= ch.utf16.count
-                let x = CTLineGetOffsetForStringIndex(ctLine, u16Pos, nil)
-                offsets.append(x)
+            guard let utf16Boundaries = textStorageRef.utf16Boundaries(in: range),
+                  utf16Boundaries.count == range.count + 1,
+                  utf16Boundaries.last == attrString.length else { return nil }
+            _cachedOffsets = utf16Boundaries.map {
+                CTLineGetOffsetForStringIndex(ctLine, $0, nil)
             }
-
-            _cachedOffsets = offsets.isEmpty ? [0.0] : offsets
             _widthAndOffsetsFixed = true
         }
         

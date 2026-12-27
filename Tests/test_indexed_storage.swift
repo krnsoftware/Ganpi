@@ -1,0 +1,248 @@
+// Stage 4b：実KTextStorage、KIndexedString、KUndoManager、KCompletionSnapshotの統合試験。
+// UI全体や構文パーサーの代わりに最小限のスタブをリンクする。
+// 実際の文字列取得、走査、通知、行インデックス、Undo、属性付与を試験する。
+import Cocoa
+
+func log(_ message: String, from: Any? = nil) {}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var deleteBuffer = ""
+}
+
+enum KSyntaxType {
+    case plain
+    func makeParser(storage: KTextStorageReadable) -> KSyntaxParser {
+        KSyntaxParserPlain(storage: storage)
+    }
+}
+
+struct KAttributedSpan {
+    let range: Range<Int>
+    let attributes: [NSAttributedString.Key: Any]
+}
+
+class KSyntaxParser {
+    var type: KSyntaxType { .plain }
+    var baseTextColor: NSColor { .textColor }
+    var edits: [(Range<Int>, Int)] = []
+    var spans: [KAttributedSpan] = []
+    func noteEdit(oldRange: Range<Int>, newCount: Int) { edits.append((oldRange, newCount)) }
+    func ensureUpToDate(for range: Range<Int>) {}
+    func attributes(in range: Range<Int>, tabWidth: Int) -> [KAttributedSpan] { spans }
+    func wordRange(at index: Int) -> Range<Int>? { nil }
+}
+
+final class KSyntaxParserPlain: KSyntaxParser {
+    init(storage: KTextStorageReadable) {}
+}
+
+final class KInvisibleCharacters {
+    init(syntaxType: KSyntaxType, attributes: [NSAttributedString.Key: Any]) {}
+}
+
+final class KPreference {
+    enum FontKey { case parserFont }
+    static let shared = KPreference()
+    func font(_ key: FontKey) -> NSFont { .monospacedSystemFont(ofSize: 12, weight: .regular) }
+}
+
+final class Observer {
+    var infos: [KStorageModifiedInfo] = []
+}
+
+@main
+struct KIndexedStorageTests {
+    static var checks = 0
+
+    static func check(_ condition: @autoclosure () -> Bool,
+                      _ message: String, line: Int = #line) {
+        checks += 1
+        precondition(condition(), "\(message) (line \(line))")
+    }
+
+    static func sameBytes(_ a: String, _ b: String) -> Bool {
+        a.utf8.elementsEqual(b.utf8)
+    }
+
+    static func reset(_ storage: KTextStorage, to source: String, observer: Observer) {
+        check(storage.replaceString(in: 0..<storage.count, with: source), "Reset")
+        storage.resetUndoHistory()
+        storage.parser.edits.removeAll()
+        observer.infos.removeAll()
+    }
+
+    // 比較用の独立ハンドルは編集結果からではなく、毎回全文を生成し直す。
+    static func verify(_ storage: KTextStorage, source: String) throws {
+        let reference = try KIndexedString(source)
+        let n = reference.count
+        check(storage.count == n, "Grapheme count")
+        check(sameBytes(storage.string, source), "Full UTF-8")
+        check(sameBytes(storage.string(in: 0..<n), source), "Range UTF-8")
+        var newlines: [Int] = []
+        var boundaries = [0]
+        for i in 0..<n {
+            let part = try reference.string(in: i..<(i + 1))
+            let actual = storage.stringIfValid(in: i..<(i + 1))
+            check(actual.map { sameBytes($0, part) } == true, "Cluster UTF-8")
+            let ascii = try reference.ascii(at: i)
+            check(storage.ascii(at: i) == ascii, "ASCII")
+            if ascii == FC.lf { newlines.append(i) }
+            boundaries.append(boundaries.last! + part.utf16.count)
+            if let first = part.first, first.utf8.count == part.utf8.count {
+                check(storage[i].map { sameBytes(String($0), part) } == true, "Character")
+            } else {
+                check(storage[i] == nil, "Unrepresentable Character must not truncate UTF-8")
+            }
+        }
+        check(storage.utf16Boundaries(in: 0..<n) == boundaries, "UTF-16 boundaries")
+        for i in 0...n {
+            let expected = boundaries[i...].map { $0 - boundaries[i] }
+            check(storage.utf16Boundaries(in: i..<n) == expected, "Relative UTF-16 boundaries")
+        }
+        check(storage.newlineIndices == newlines, "LF indices")
+        check(storage.hardLineCount == newlines.count + 1, "Hard line count")
+        for i in 0...n {
+            check(storage.lineIndex(at: i) == newlines.filter { $0 < i }.count, "Line index")
+        }
+        for line in 0...newlines.count {
+            let lower = line == 0 ? 0 : newlines[line - 1] + 1
+            let upper = line == newlines.count ? n : newlines[line]
+            check(storage.lineRange(atLineIndex: line) == lower..<upper, "Physical line range")
+        }
+        check(storage[-1] == nil && storage[n] == nil, "Invalid character")
+        check(storage.stringIfValid(in: -1..<0) == nil, "Invalid range")
+        check(storage.stringIfValid(in: n..<(n + 1)) == nil, "Invalid range")
+        check(sameBytes(storage.string(in: -2..<(n + 2)), source), "Clamped range")
+    }
+
+    static func testEdit(_ storage: KTextStorage, observer: Observer,
+                         source: String, range: Range<Int>, replacement: String,
+                         expectedOld: Range<Int>? = nil, expectedNew: Range<Int>? = nil) throws {
+        reset(storage, to: source, observer: observer)
+        try verify(storage, source: source) // 編集前の遅延キャッシュも生成する。
+        let reference = try KIndexedString(source)
+        let prefix = try reference.string(in: 0..<range.lowerBound)
+        let suffix = try reference.string(in: range.upperBound..<reference.count)
+        let expected = prefix + replacement + suffix
+        let edit = try reference.replace(in: range, with: replacement)
+        if let expectedOld { check(edit.oldRange == expectedOld, "Expected old range") }
+        if let expectedNew { check(edit.newRange == expectedNew, "Expected new range") }
+        let oldPart = try KIndexedString(edit.oldString)
+        let newPart = try reference.string(in: edit.newRange)
+        let newPartIndexed = try KIndexedString(newPart)
+        func lfCount(_ indexed: KIndexedString) throws -> Int {
+            try (0..<indexed.count).filter { try indexed.ascii(at: $0) == FC.lf }.count
+        }
+        let deleted = try lfCount(oldPart)
+        let inserted = try lfCount(newPartIndexed)
+        check(storage.replaceString(in: range, with: replacement), "Edit")
+        try verify(storage, source: expected)
+        check(observer.infos.count == 1 && storage.parser.edits.count == 1, "One notification")
+        let info = observer.infos[0]
+        check(info.range == edit.oldRange && info.insertedCount == edit.newRange.count, "Notification edit range")
+        check(info.deletedNewlineCount == deleted && info.insertedNewlineCount == inserted, "Notification LF counts")
+        check(storage.parser.edits[0].0 == edit.oldRange && storage.parser.edits[0].1 == edit.newRange.count, "Parser edit")
+        check(storage.undo(), "Undo")
+        try verify(storage, source: source)
+        check(storage.redo(), "Redo")
+        try verify(storage, source: expected)
+        let notificationCount = observer.infos.count
+        check(!storage.replaceString(in: -1..<0, with: "X"), "Reject invalid edit")
+        check(observer.infos.count == notificationCount && sameBytes(storage.string, expected), "Failed edit is inert")
+    }
+
+    static func main() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "Ganpi-stage4b-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let delegate = AppDelegate()
+        NSApplication.shared.delegate = delegate
+        let storage = KTextStorage(undoBlobDirectory: directory)
+        let observer = Observer()
+        storage.addObserver(observer) { [weak observer] note in
+            if case .textChanged(let info) = note { observer?.infos.append(info) }
+        }
+
+        try testEdit(storage, observer: observer, source: "a", range: 1..<1,
+                     replacement: "\u{301}", expectedOld: 0..<1, expectedNew: 0..<1)
+        try testEdit(storage, observer: observer, source: "\rXY\n", range: 1..<3,
+                     replacement: "", expectedOld: 0..<4, expectedNew: 0..<1)
+        check(delegate.deleteBuffer == "XY", "Delete buffer uses requested range, not expanded range")
+        try testEdit(storage, observer: observer, source: "\r\n", range: 0..<1, replacement: "\n")
+        try testEdit(storage, observer: observer, source: "👩💻", range: 1..<1, replacement: "\u{200D}")
+        try testEdit(storage, observer: observer, source: "🇯🇵🇺🇸🇫", range: 0..<0, replacement: "🇨")
+        try testEdit(storage, observer: observer, source: "日本語\0\n", range: 1..<3, replacement: "か\u{3099}")
+        try testEdit(storage, observer: observer, source: "", range: 0..<0, replacement: "")
+        try testEdit(storage, observer: observer, source: "", range: 0..<0, replacement: "x\n")
+
+        reset(storage, to: "a日", observer: observer)
+        check(storage.swapAdjacentCharacters(at: 0), "Swap")
+        try verify(storage, source: "日a")
+        check(storage.undo(), "Undo swap")
+        try verify(storage, source: "a日")
+        check(storage.insertCharacter("b", at: 0), "Insert Character")
+        check(storage.insertString("X", at: 1), "Insert String")
+        check(storage.deleteCharacters(in: 1..<2), "Delete")
+        try verify(storage, source: "ba日")
+
+        // 指定範囲の比較はバイト完全一致、TextRangeRefは正規化等価。
+        reset(storage, to: "é e\u{301} ab_12 ++\r\n\nあいう", observer: observer)
+        check(storage.compare(0..<1, with: "e\u{301}") == 1, "Byte comparison")
+        check(storage.equals(0..<1, 2..<3), "Canonical equivalence")
+        check(storage.hash(of: 0..<1) == storage.hash(of: 2..<3), "Canonical hash")
+        check(storage.find("ab_12", in: 0..<storage.count, direction: .forward) == 4..<9, "Find")
+        check(storage.asciiIdentifierRange(at: 5) == 4..<9, "ASCII identifier")
+        check(storage.asciiSymbolClusterRange(at: 10) == 10..<12, "ASCII symbols")
+        check(storage.scan(in: 0..<storage.count, targets: [FC.lf], escape: nil)?.index == 13, "Scan genuine LF")
+        check(storage.skip(in: 4..<storage.count, allowed: Array("ab_12".utf8),
+                           includeNonASCII: false, direction: .forward) == 4..<9, "Skip")
+        check(storage.japaneseClusterRange(at: 15) == 14..<17, "Japanese run")
+        check(storage.scan(in: 0..<storage.count, targets: [0xFF], escape: nil) == nil, "Invalid target")
+
+        reset(storage, to: "alpha beta cl日ss alpha\r\nword", observer: observer)
+        let snapshot = storage.completionSnapshot()
+        let expectedCatalog = ["alpha", "beta", "word"].map { Array($0.utf8) }
+        check(snapshot.defaultCatalog(minWordLength: 2, maxWordLength: 20) == expectedCatalog, "Completion")
+        reset(storage, to: "new", observer: observer)
+        check(snapshot.defaultCatalog(minWordLength: 2, maxWordLength: 20) == expectedCatalog,
+              "Snapshot isolated from subsequent edits")
+        check(storage.completionSnapshot().defaultCatalog(minWordLength: 2, maxWordLength: 20)
+              == [Array("new".utf8)], "New snapshot")
+
+        // tab→spaceによりSwiftの再分割結果が変化してもCの文字座標で属性を与える。
+        let drawSource = "X\t\u{301}é👩🏽‍💻Z"
+        reset(storage, to: drawSource, observer: observer)
+        let key = NSAttributedString.Key("stage4b-test")
+        storage.parser.spans = [
+            .init(range: 2..<3, attributes: [key: "mark"]),
+            .init(range: 5..<6, attributes: [key: "last"])
+        ]
+        let attr = storage.attributedString(for: 0..<storage.count, tabWidth: nil, withoutColors: false)!
+        let drawReference = try KIndexedString(drawSource)
+        check(sameBytes(attr.string, "X \u{301}é👩🏽‍💻Z"), "Rendered UTF-8")
+        check(attr.length == drawSource.utf16.count, "Rendered UTF-16 length")
+        check(attr.attribute(key, at: 2, effectiveRange: nil) as? String == "mark", "Mark attribute")
+        let lastOffset = try drawReference.string(in: 0..<5).utf16.count
+        check(attr.attribute(key, at: lastOffset, effectiveRange: nil) as? String == "last", "Emoji boundary attribute")
+        storage.parser.spans = []
+
+        // ランダムな編集位置を使って、毎回全文再分割した結果との一致とUndo/Redoを検証。
+        var rng: UInt64 = 0x4B01
+        func random(_ limit: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Int((rng >> 32) % UInt64(limit))
+        }
+        let atoms = ["a", "あ", "漢", "\n", "\r", "\r\n", "\0", "\t", "\u{301}",
+                     "\u{200D}", "👩", "💻", "🇦", "🇧", "🇨", "क्", "ष", "é", "e\u{301}"]
+        for _ in 0..<240 {
+            let source = (0..<random(18)).map { _ in atoms[random(atoms.count)] }.joined()
+            let indexed = try KIndexedString(source)
+            let lower = random(indexed.count + 1)
+            let upper = lower + random(indexed.count - lower + 1)
+            let replacement = (0..<random(6)).map { _ in atoms[random(atoms.count)] }.joined()
+            try testEdit(storage, observer: observer, source: source,
+                         range: lower..<upper, replacement: replacement)
+        }
+        print("All Stage 4b indexed storage tests passed. (\(checks) checks)")
+    }
+}

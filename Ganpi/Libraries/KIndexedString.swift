@@ -114,6 +114,54 @@ final class KIndexedString {
         try string(in: 0..<count)
     }
 
+    // Swiftとlibgraphemeの境界が違う場合、単一Characterには変換できない。
+    // 一部だけを返して文字を失うことはしない。
+    func character(at index: Int) -> Character? {
+        guard index >= 0, index < count else { return nil }
+        if let byte = try? ascii(at: index) {
+            return Character(UnicodeScalar(Int(byte))!)
+        }
+        guard let text = try? string(in: index..<(index + 1)),
+              let character = text.first, character.utf8.count == text.utf8.count else { return nil }
+        return character
+    }
+
+    // 範囲先頭を0とした各書記素境界のUTF-16位置（末尾の番兵を含む）。
+    // SwiftのCharacter列挙ではなくC側の確定済みバイト境界を使う。
+    func utf16Boundaries(in range: Range<Int>, source: String? = nil) throws -> [Int] {
+        let length = try byteCount(in: range)
+        if length == range.count {
+            return Array(0...range.count)
+        }
+        var text: String
+        if let source {
+            text = source // 呼出側で取得した同じ範囲のUTF-8
+        } else {
+            text = try string(in: range)
+        }
+        return try text.withUTF8 { bytes in
+            guard bytes.count == length else { throw Failure.invalidResult }
+            var boundaries: [Int] = [0]
+            boundaries.reserveCapacity(range.count + 1)
+            var byteIndex = 0
+            var utf16Index = 0
+            for end in (range.lowerBound + 1)...range.upperBound {
+                let offset = try byteCount(in: range.lowerBound..<end)
+                guard byteIndex < offset, offset <= bytes.count else { throw Failure.invalidResult }
+                while byteIndex < offset {
+                    let byte = bytes[byteIndex]
+                    // UTF-8の継続バイト以外がUnicodeスカラーの開始位置。
+                    if byte & 0xC0 != 0x80 {
+                        utf16Index += byte >= 0xF0 ? 2 : 1
+                    }
+                    byteIndex += 1
+                }
+                boundaries.append(utf16Index)
+            }
+            return boundaries
+        }
+    }
+
     // MARK: - 編集
 
     @discardableResult

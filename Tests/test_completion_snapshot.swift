@@ -367,7 +367,7 @@ struct KCompletionSnapshotTests {
                 }
 
                 if i >= 0 && i < n {
-                    check(Array(snapshot.character(at: i).utf8) == originalBytes[i], "Snapshot character: " + context)
+                    check(Array(snapshot.character(at: i)!.utf8) == originalBytes[i], "Snapshot character: " + context)
                     checks += 1
                 }
             }
@@ -378,7 +378,7 @@ struct KCompletionSnapshotTests {
 
             // storageへの書き込みで既に渡したスナップショットが変更されないこと。
             storage.replace(in: 0..<n, with: "after")
-            check(snapshot.count == n && (0..<n).map { Array(snapshot.character(at: $0).utf8) } == originalBytes,
+            check(snapshot.count == n && (0..<n).map { Array(snapshot.character(at: $0)!.utf8) } == originalBytes,
                   "Immutable snapshot after replacement")
             check(storage.completionSnapshot().count == 5, "Fresh snapshot after replacement")
             checks += 2

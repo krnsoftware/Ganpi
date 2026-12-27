@@ -5,24 +5,30 @@
 
 import Foundation
 
-// 補完候補生成専用の不変スナップショット。編集されるstorageには触れない。
-// 現段階ではCharacter配列の値セマンティクスを利用し、非ASCIIを代替バイトに変換しない。
-struct KCompletionSnapshot: Sendable {
-    private let _characters: ArraySlice<Character>
+// 編集可能なstorageから独立した、補完専用の不変スナップショット。
+// C側の読取りは内部状態を変更しない。この型は所有ハンドルを公開・編集しない。
+struct KCompletionSnapshot: @unchecked Sendable {
+    private let _indexed: KIndexedString?
 
-    init(characters: ArraySlice<Character>) {
-        _characters = characters
+    init(copyOf source: KIndexedString) throws {
+        _indexed = try source.clone()
     }
 
-    var count: Int { _characters.count }
+    private init() {
+        _indexed = nil
+    }
 
-    func character(at index: Int) -> Character {
-        _characters[_characters.startIndex + index]
+    static var empty: KCompletionSnapshot { KCompletionSnapshot() }
+
+    var count: Int { _indexed?.count ?? 0 }
+
+    func character(at index: Int) -> Character? {
+        _indexed?.character(at: index)
     }
 
     func ascii(at index: Int) -> UInt8? {
-        guard index >= 0, index < count else { return nil }
-        return character(at: index).singleByteValue
+        guard let indexed = _indexed else { return nil }
+        return try? indexed.ascii(at: index)
     }
 
     // 既存の近似的な識別子境界を維持するが、ASCII候補への誤変換は行わない。
@@ -37,20 +43,20 @@ struct KCompletionSnapshot: Sendable {
     }
 
     private func isNonASCII(at index: Int) -> Bool {
-        guard index >= 0, index < count else { return false }
-        return character(at: index).utf8.contains { $0 >= 0x80 }
+        guard let indexed = _indexed, index >= 0, index < count,
+              let range = try? indexed.skip(in: index..<(index + 1), allowed: [],
+                                              includeNonASCII: true) else { return false }
+        return !range.isEmpty
     }
 
     func asciiBytes(in range: Range<Int>) -> [UInt8]? {
         guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
-        let base = _characters.startIndex
-        var result: [UInt8] = []
-        result.reserveCapacity(range.count)
-        for ch in _characters[(base + range.lowerBound)..<(base + range.upperBound)] {
-            guard let byte = ch.singleByteValue else { return nil }
-            result.append(byte)
-        }
-        return result
+        if range.isEmpty { return [] }
+        guard let indexed = _indexed,
+              (try? indexed.byteCount(in: range)) == range.count,
+              let text = try? indexed.string(in: range) else { return nil }
+        // 1クラスタが1バイトなら真正ASCII。CRLFや非ASCIIは含まれない。
+        return Array(text.utf8)
     }
 
     // 現在の補完はASCIIに限定する。複数バイトのクラスタを含む接頭辞は対象外。
