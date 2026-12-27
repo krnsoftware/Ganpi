@@ -32,9 +32,17 @@ final class KSyntaxParserCss: KSyntaxParser {
     private var _lines: [KLineInfo] = []
 
     // @media / @supports / @container 判定用（定数は private let）
-    private let _tokenAtMedia = Array("@media".utf8)
-    private let _tokenAtSupports = Array("@supports".utf8)
-    private let _tokenAtContainer = Array("@container".utf8)
+    private let _tokenAtMedia = "@media"
+    private let _tokenAtSupports = "@supports"
+    private let _tokenAtContainer = "@container"
+
+    private let _spaces: [UInt8] = [FC.space, FC.tab]
+    private let _identifierBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".utf8)
+    private let _declarationBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- \t".utf8)
+    private let _unitBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ%".utf8)
+    private let _digits: [UInt8] = Array("0123456789".utf8)
+    private let _hexDigits: [UInt8] = Array("0123456789abcdefABCDEF".utf8)
+    private lazy var _keywordTexts: [String] = keywords.map { String(decoding: $0, as: UTF8.self) }
 
     init(storage: KTextStorageReadable) {
         super.init(storage: storage, type: .css)
@@ -105,53 +113,42 @@ final class KSyntaxParserCss: KSyntaxParser {
 
         _ = parseLine(lineRange: lineRange,
                       startState: startState,
-                      keywords: keywords,
+                      paintKeywords: true,
                       emit: emitSpan)
 
         return spans
     }
 
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
-        if n == 0 { return nil }
+        let n = storage.count
+        guard n > 0, index >= 0, index <= n else { return nil }
 
         var pos: Int? = nil
-        if index >= 0 && index < n {
-            if isCssIdentPart(bytes[index]) || bytes[index] == FC.at { pos = index }
+        if index < n, isCssIdentPart(at: index) || storage.ascii(at: index) == FC.at {
+            pos = index
         }
-        if pos == nil, index > 0 && index - 1 < n {
-            if isCssIdentPart(bytes[index - 1]) || bytes[index - 1] == FC.at { pos = index - 1 }
+        if pos == nil, index > 0,
+           isCssIdentPart(at: index - 1) || storage.ascii(at: index - 1) == FC.at {
+            pos = index - 1
         }
         guard let p = pos else { return nil }
 
-        var left = p
-        while left > 0 && isCssIdentPart(bytes[left - 1]) { left -= 1 }
-
-        if left > 0 && bytes[left - 1] == FC.at {
+        var left = storage.skip(in: 0..<p, allowed: _identifierBytes, includeNonASCII: true,
+                                direction: .backward)?.lowerBound ?? p
+        if left > 0, storage.ascii(at: left - 1) == FC.at {
             left -= 1
-            if (left + 1) >= n || !isCssIdentStart(bytes[left + 1]) { return nil }
-        } else {
-            if !isCssIdentStart(bytes[left]) { return nil }
+            guard left + 1 < n, isCssIdentStart(at: left + 1) else { return nil }
+        } else if !isCssIdentStart(at: left) {
+            return nil
         }
 
-        var right = p + 1
-        if bytes[left] == FC.at {
-            right = max(right, left + 1)
-            while right < n && isCssIdentPart(bytes[right]) { right += 1 }
-        } else {
-            while right < n && isCssIdentPart(bytes[right]) { right += 1 }
-        }
-
-        if left >= right { return nil }
-        return left..<right
+        let right = storage.skip(in: (p + 1)..<n, allowed: _identifierBytes,
+                                 includeNonASCII: true, direction: .forward)?.upperBound ?? (p + 1)
+        return left < right ? left..<right : nil
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {     // range is ignored for now.
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return [] }
 
         // endState を参照するため、全文を一度 up-to-date にしておく
@@ -163,169 +160,6 @@ final class KSyntaxParserCss: KSyntaxParser {
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(128)
-
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func trimmedRange(_ lineRange: Range<Int>) -> Range<Int>? {
-            var a = lineRange.lowerBound
-            var b = lineRange.upperBound
-            while a < b && isSpaceOrTab(bytes[a]) { a += 1 }
-            while b > a && isSpaceOrTab(bytes[b - 1]) { b -= 1 }
-            if a >= b { return nil }
-            return a..<b
-        }
-
-        func firstOpenBraceIndex(in lineRange: Range<Int>, startState: KEndState, limit: Int?) -> Int? {
-            let end = min(lineRange.upperBound, limit ?? lineRange.upperBound)
-            if lineRange.lowerBound >= end { return nil }
-
-            @inline(__always)
-            func isEscaped(at index: Int, lineStart: Int) -> Bool {
-                if index <= lineStart { return false }
-                var backslashCount = 0
-                var j = index - 1
-                while j >= lineStart && bytes[j] == FC.backSlash {
-                    backslashCount += 1
-                    if j == 0 { break }
-                    j -= 1
-                }
-                return (backslashCount & 1) == 1
-            }
-
-            @inline(__always)
-            func findBlockCommentEnd(from i0: Int) -> Int? {
-                var i = i0
-                while i + 1 < end {
-                    if bytes[i] == FC.asterisk && bytes[i + 1] == FC.slash { return i }
-                    i += 1
-                }
-                return nil
-            }
-
-            var i = lineRange.lowerBound
-            var state = startState
-
-            // 行頭で継続している block comment / string を処理してから走査を開始
-            switch state {
-            case .inBlockComment:
-                if let close = findBlockCommentEnd(from: i) {
-                    i = close + 2
-                    state = .neutral(braceDepth: state.braceDepth)
-                } else {
-                    return nil
-                }
-
-            case .inSingleQuote:
-                var j = i
-                while j < end {
-                    if bytes[j] == FC.singleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                        i = j + 1
-                        state = .neutral(braceDepth: state.braceDepth)
-                        break
-                    }
-                    j += 1
-                }
-                if j >= end { return nil }
-
-            case .inDoubleQuote:
-                var j = i
-                while j < end {
-                    if bytes[j] == FC.doubleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                        i = j + 1
-                        state = .neutral(braceDepth: state.braceDepth)
-                        break
-                    }
-                    j += 1
-                }
-                if j >= end { return nil }
-
-            case .neutral:
-                break
-            }
-
-            while i < end {
-                let b = bytes[i]
-
-                if b == FC.slash && (i + 1) < end && bytes[i + 1] == FC.asterisk {
-                    if let close = findBlockCommentEnd(from: i + 2) {
-                        i = close + 2
-                        continue
-                    } else {
-                        return nil
-                    }
-                }
-
-                if b == FC.singleQuote {
-                    var j = i + 1
-                    while j < end {
-                        if bytes[j] == FC.singleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                            i = j + 1
-                            break
-                        }
-                        j += 1
-                    }
-                    if j >= end { return nil }
-                    continue
-                }
-
-                if b == FC.doubleQuote {
-                    var j = i + 1
-                    while j < end {
-                        if bytes[j] == FC.doubleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                            i = j + 1
-                            break
-                        }
-                        j += 1
-                    }
-                    if j >= end { return nil }
-                    continue
-                }
-
-                if b == FC.leftBrace {
-                    return i
-                }
-
-                i += 1
-            }
-
-            return nil
-        }
-
-        func headerNameRangeFromSameLine(_ lineRange: Range<Int>, braceIndex: Int) -> Range<Int>? {
-            guard let t = trimmedRange(lineRange) else { return nil }
-            var end = min(braceIndex, t.upperBound)
-            while end > t.lowerBound && isSpaceOrTab(bytes[end - 1]) { end -= 1 }
-            if end <= t.lowerBound { return nil }
-
-            // 末尾の ',' は selector list 用に落とす
-            if bytes[end - 1] == FC.comma {
-                end -= 1
-                while end > t.lowerBound && isSpaceOrTab(bytes[end - 1]) { end -= 1 }
-            }
-
-            if end <= t.lowerBound { return nil }
-            return t.lowerBound..<end
-        }
-
-        func headerNameRangeFromWholeLine(_ lineRange: Range<Int>) -> Range<Int>? {
-            guard var t = trimmedRange(lineRange) else { return nil }
-
-            // 末尾の ',' は selector list 用に落とす
-            if bytes[t.upperBound - 1] == FC.comma {
-                var e = t.upperBound - 1
-                while e > t.lowerBound && isSpaceOrTab(bytes[e - 1]) { e -= 1 }
-                if e <= t.lowerBound { return nil }
-                t = t.lowerBound..<e
-            }
-
-            return t
-        }
-
-        func isAtRule(_ nameRange: Range<Int>) -> Bool {
-            let i = nameRange.lowerBound
-            if i < 0 || i >= n { return false }
-            return bytes[i] == FC.at
-        }
 
         var line = 0
         while line < lineCount {
@@ -345,13 +179,13 @@ final class KSyntaxParserCss: KSyntaxParser {
                         let prevRange = storage.lineRange(atLineIndex: prev)
                         if let tr = trimmedRange(prevRange) {
                             // 空行でなければ対象。ただし "}" 単独行は無視。
-                            if tr.count == 1, bytes[tr.lowerBound] == FC.rightBrace {
+                            if tr.count == 1, storage.ascii(at: tr.lowerBound) == FC.rightBrace {
                                 prev -= 1
                                 continue
                             }
 
                             // 末尾 ',' の行だけを selector list とみなして拾う
-                            if bytes[tr.upperBound - 1] == FC.comma {
+                            if storage.ascii(at: tr.upperBound - 1) == FC.comma {
                                 headerLines.append(prev)
                                 prev -= 1
                                 continue
@@ -377,7 +211,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                     // 2) '{' 単独行（前行の selector / @rule を拾う）
                     if let t = trimmedRange(lineRange),
                        t.count == 1,
-                       bytes[t.lowerBound] == FC.leftBrace {
+                       storage.ascii(at: t.lowerBound) == FC.leftBrace {
 
                         var headerLines: [Int] = []
                         var prev = line - 1
@@ -385,13 +219,13 @@ final class KSyntaxParserCss: KSyntaxParser {
                             let prevRange = storage.lineRange(atLineIndex: prev)
                             if let tr = trimmedRange(prevRange) {
                                 // 空行でなければ採用（ただし閉じ brace のみ行は無視）
-                                if tr.count == 1, bytes[tr.lowerBound] == FC.rightBrace {
+                                if tr.count == 1, storage.ascii(at: tr.lowerBound) == FC.rightBrace {
                                     prev -= 1
                                     continue
                                 }
                                 headerLines.append(prev)
                                 // selector list 継続（末尾 ','）ならさらに上へ
-                                if bytes[tr.upperBound - 1] == FC.comma {
+                                if storage.ascii(at: tr.upperBound - 1) == FC.comma {
                                     prev -= 1
                                     continue
                                 }
@@ -421,9 +255,7 @@ final class KSyntaxParserCss: KSyntaxParser {
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
@@ -435,168 +267,8 @@ final class KSyntaxParserCss: KSyntaxParser {
         let lineIndex = storage.lineIndex(at: safeIndex)
         if lineIndex < 0 { return (nil, nil) }
 
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func trimmedRange(_ lineRange: Range<Int>) -> Range<Int>? {
-            var a = lineRange.lowerBound
-            var b = lineRange.upperBound
-            while a < b && isSpaceOrTab(bytes[a]) { a += 1 }
-            while b > a && isSpaceOrTab(bytes[b - 1]) { b -= 1 }
-            if a >= b { return nil }
-            return a..<b
-        }
-
-        func firstOpenBraceIndex(in lineRange: Range<Int>, startState: KEndState, limit: Int?) -> Int? {
-            let end = min(lineRange.upperBound, limit ?? lineRange.upperBound)
-            if lineRange.lowerBound >= end { return nil }
-
-            @inline(__always)
-            func isEscaped(at index: Int, lineStart: Int) -> Bool {
-                if index <= lineStart { return false }
-                var backslashCount = 0
-                var j = index - 1
-                while j >= lineStart && bytes[j] == FC.backSlash {
-                    backslashCount += 1
-                    if j == 0 { break }
-                    j -= 1
-                }
-                return (backslashCount & 1) == 1
-            }
-
-            @inline(__always)
-            func findBlockCommentEnd(from i0: Int) -> Int? {
-                var i = i0
-                while i + 1 < end {
-                    if bytes[i] == FC.asterisk && bytes[i + 1] == FC.slash { return i }
-                    i += 1
-                }
-                return nil
-            }
-
-            var i = lineRange.lowerBound
-            var state = startState
-
-            switch state {
-            case .inBlockComment:
-                if let close = findBlockCommentEnd(from: i) {
-                    i = close + 2
-                    state = .neutral(braceDepth: state.braceDepth)
-                } else {
-                    return nil
-                }
-
-            case .inSingleQuote:
-                var j = i
-                while j < end {
-                    if bytes[j] == FC.singleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                        i = j + 1
-                        state = .neutral(braceDepth: state.braceDepth)
-                        break
-                    }
-                    j += 1
-                }
-                if j >= end { return nil }
-
-            case .inDoubleQuote:
-                var j = i
-                while j < end {
-                    if bytes[j] == FC.doubleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                        i = j + 1
-                        state = .neutral(braceDepth: state.braceDepth)
-                        break
-                    }
-                    j += 1
-                }
-                if j >= end { return nil }
-
-            case .neutral:
-                break
-            }
-
-            while i < end {
-                let b = bytes[i]
-
-                if b == FC.slash && (i + 1) < end && bytes[i + 1] == FC.asterisk {
-                    if let close = findBlockCommentEnd(from: i + 2) {
-                        i = close + 2
-                        continue
-                    } else {
-                        return nil
-                    }
-                }
-
-                if b == FC.singleQuote {
-                    var j = i + 1
-                    while j < end {
-                        if bytes[j] == FC.singleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                            i = j + 1
-                            break
-                        }
-                        j += 1
-                    }
-                    if j >= end { return nil }
-                    continue
-                }
-
-                if b == FC.doubleQuote {
-                    var j = i + 1
-                    while j < end {
-                        if bytes[j] == FC.doubleQuote && !isEscaped(at: j, lineStart: lineRange.lowerBound) {
-                            i = j + 1
-                            break
-                        }
-                        j += 1
-                    }
-                    if j >= end { return nil }
-                    continue
-                }
-
-                if b == FC.leftBrace {
-                    return i
-                }
-
-                i += 1
-            }
-
-            return nil
-        }
-
-        func headerNameRangeFromSameLine(_ lineRange: Range<Int>, braceIndex: Int) -> Range<Int>? {
-            guard let t = trimmedRange(lineRange) else { return nil }
-            var end = min(braceIndex, t.upperBound)
-            while end > t.lowerBound && isSpaceOrTab(bytes[end - 1]) { end -= 1 }
-            if end <= t.lowerBound { return nil }
-
-            if bytes[end - 1] == FC.comma {
-                end -= 1
-                while end > t.lowerBound && isSpaceOrTab(bytes[end - 1]) { end -= 1 }
-            }
-
-            if end <= t.lowerBound { return nil }
-            return t.lowerBound..<end
-        }
-
-        func headerNameRangeFromWholeLine(_ lineRange: Range<Int>) -> Range<Int>? {
-            guard var t = trimmedRange(lineRange) else { return nil }
-
-            if bytes[t.upperBound - 1] == FC.comma {
-                var e = t.upperBound - 1
-                while e > t.lowerBound && isSpaceOrTab(bytes[e - 1]) { e -= 1 }
-                if e <= t.lowerBound { return nil }
-                t = t.lowerBound..<e
-            }
-
-            return t
-        }
-
         func nameString(_ r: Range<Int>) -> String {
             return storage.string(in: r).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        func isAtRule(_ r: Range<Int>) -> Bool {
-            let i = r.lowerBound
-            if i < 0 || i >= n { return false }
-            return bytes[i] == FC.at
         }
 
         // caret 行までの braceDepth を概算（行前半は _lines の endState を使う）
@@ -615,24 +287,11 @@ final class KSyntaxParserCss: KSyntaxParser {
             var i = lineRange.lowerBound
             var state = startState
 
-            @inline(__always)
-            func isEscaped(at index: Int, lineStart: Int) -> Bool {
-                if index <= lineStart { return false }
-                var backslashCount = 0
-                var j = index - 1
-                while j >= lineStart && bytes[j] == FC.backSlash {
-                    backslashCount += 1
-                    if j == 0 { break }
-                    j -= 1
-                }
-                return (backslashCount & 1) == 1
-            }
-
             while i < limit {
-                let b = bytes[i]
+                let b = storage.ascii(at: i)
 
                 if case .inBlockComment = state {
-                    if (i + 1) < limit, bytes[i] == FC.asterisk, bytes[i + 1] == FC.slash {
+                    if (i + 1) < limit, storage.ascii(at: i) == FC.asterisk, storage.ascii(at: i + 1) == FC.slash {
                         state = .neutral(braceDepth: depthAtCaret)
                         i += 2
                         continue
@@ -641,7 +300,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                     continue
                 }
 
-                if b == FC.slash && (i + 1) < limit && bytes[i + 1] == FC.asterisk {
+                if b == FC.slash && (i + 1) < limit && storage.ascii(at: i + 1) == FC.asterisk {
                     state = .inBlockComment(braceDepth: depthAtCaret)
                     i += 2
                     continue
@@ -703,7 +362,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                 if nameRange == nil {
                     if let t = trimmedRange(lr),
                        t.count == 1,
-                       bytes[t.lowerBound] == FC.leftBrace {
+                       storage.ascii(at: t.lowerBound) == FC.leftBrace {
                         let prevLine = searchLine - 1
                         if prevLine >= 0 {
                             let pr = storage.lineRange(atLineIndex: prevLine)
@@ -738,7 +397,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                     if nameRange == nil {
                         if let t = trimmedRange(lr),
                            t.count == 1,
-                           bytes[t.lowerBound] == FC.leftBrace {
+                           storage.ascii(at: t.lowerBound) == FC.leftBrace {
                             let prevLine = searchOuterLine - 1
                             if prevLine >= 0 {
                                 let pr = storage.lineRange(atLineIndex: prevLine)
@@ -784,7 +443,7 @@ final class KSyntaxParserCss: KSyntaxParser {
             let lineRange = storage.lineRange(atLineIndex: line)
             let new = parseLine(lineRange: lineRange,
                                 startState: state,
-                                keywords: nil,
+                                paintKeywords: false,
                                 emit: emitNothing)
 
             _lines[line].endState = new
@@ -801,221 +460,234 @@ final class KSyntaxParserCss: KSyntaxParser {
         // no-op（scan only）
     }
 
-    private func isCssIdentStart(_ b: UInt8) -> Bool {
-        if b.isAsciiAlpha { return true }
-        if b == FC.underscore { return true }
-        if b == FC.minus { return true }
-        return false
+    private func skipSpaces(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _spaces, includeNonASCII: false,
+                     direction: .forward)?.upperBound ?? start
     }
 
-    private func isCssIdentPart(_ b: UInt8) -> Bool {
-        if b.isAsciiAlpha { return true }
-        if b.isAsciiDigit { return true }
-        if b == FC.underscore { return true }
-        if b == FC.minus { return true }
-        return false
+    private func trimEnd(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _spaces, includeNonASCII: false,
+                     direction: .backward)?.lowerBound ?? end
     }
 
-    private func isAsciiHexDigit(_ b: UInt8) -> Bool {
-        if b.isAsciiDigit { return true }
-        return (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+    private func trimmedRange(_ lineRange: Range<Int>) -> Range<Int>? {
+        let start = skipSpaces(from: lineRange.lowerBound, to: lineRange.upperBound)
+        let end = trimEnd(from: start, to: lineRange.upperBound)
+        return start < end ? start..<end : nil
     }
 
-    private func isUnitChar(_ b: UInt8) -> Bool {
-        if b.isAsciiAlpha { return true }
-        if b == FC.percent { return true }
-        return false
+    private func isEscaped(at index: Int, lineStart: Int) -> Bool {
+        guard index > lineStart else { return false }
+        let escapes = storage.skip(in: lineStart..<index, allowed: [FC.backSlash],
+                                   includeNonASCII: false, direction: .backward)
+        return ((escapes?.count ?? 0) & 1) == 1
     }
 
-    private func isDeclarationColon(_ bytes: [UInt8], lineStart: Int, colonIndex: Int) -> Bool {
-        var segStart = lineStart
-        var j = colonIndex - 1
-        while j >= lineStart {
-            let b = bytes[j]
-            if b == FC.semicolon || b == FC.leftBrace {
-                segStart = j + 1
-                break
-            }
-            j -= 1
+    private func blockCommentEnd(from start: Int, to end: Int) -> Int? {
+        storage.find("*/", in: start..<end, direction: .forward)?.upperBound
+    }
+
+    private func quoteEnd(_ quote: UInt8, from start: Int, to end: Int) -> Int? {
+        storage.scan(in: start..<end, targets: [quote], escape: FC.backSlash).map { $0.index + 1 }
+    }
+
+    private func firstOpenBraceIndex(in lineRange: Range<Int>, startState: KEndState, limit: Int?) -> Int? {
+        let end = min(lineRange.upperBound, limit ?? lineRange.upperBound)
+        var i = lineRange.lowerBound
+        guard i < end else { return nil }
+
+        switch startState {
+        case .inBlockComment:
+            guard let close = blockCommentEnd(from: i, to: end) else { return nil }
+            i = close
+        case .inSingleQuote:
+            guard let close = quoteEnd(FC.singleQuote, from: i, to: end) else { return nil }
+            i = close
+        case .inDoubleQuote:
+            guard let close = quoteEnd(FC.doubleQuote, from: i, to: end) else { return nil }
+            i = close
+        case .neutral:
+            break
         }
 
-        // '(' を含むなら url(http://...) 等の誤検出が増えるので除外（安全側）
-        var k = segStart
-        while k < colonIndex {
-            if bytes[k] == FC.leftParen { return false }
-            k += 1
-        }
-
-        k = segStart
-        while k < colonIndex {
-            let b = bytes[k]
-            if b == FC.space || b == FC.tab {
-                k += 1
+        let targets = [FC.slash, FC.singleQuote, FC.doubleQuote, FC.leftBrace]
+        while let hit = storage.scan(in: i..<end, targets: targets, escape: nil) {
+            i = hit.index
+            if hit.ascii == FC.leftBrace { return i }
+            if hit.ascii == FC.slash {
+                if i + 1 < end, storage.ascii(at: i + 1) == FC.asterisk {
+                    guard let close = blockCommentEnd(from: i + 2, to: end) else { return nil }
+                    i = close
+                } else {
+                    i += 1
+                }
                 continue
             }
-            if isCssIdentPart(b) {
-                k += 1
-                continue
-            }
-            return false
+            guard let close = quoteEnd(hit.ascii, from: i + 1, to: end) else { return nil }
+            i = close
         }
-        return true
+        return nil
     }
 
-    private func propertyNameRange(_ bytes: [UInt8], lineStart: Int, colonIndex: Int) -> Range<Int>? {
-        var p = colonIndex - 1
-        while p >= lineStart && (bytes[p] == FC.space || bytes[p] == FC.tab) { p -= 1 }
-        if p < lineStart { return nil }
+    private func headerNameRangeFromSameLine(_ lineRange: Range<Int>, braceIndex: Int) -> Range<Int>? {
+        guard let t = trimmedRange(lineRange) else { return nil }
+        var end = min(braceIndex, t.upperBound)
+        guard end > t.lowerBound else { return nil }
 
-        let right = p + 1
+        end = trimEnd(from: t.lowerBound, to: end)
+        if end > t.lowerBound, storage.ascii(at: end - 1) == FC.comma {
+            end = trimEnd(from: t.lowerBound, to: end - 1)
+        }
+        return t.lowerBound < end ? t.lowerBound..<end : nil
+    }
 
-        var left = p
-        while left >= lineStart && isCssIdentPart(bytes[left]) { left -= 1 }
-        left += 1
+    private func headerNameRangeFromWholeLine(_ lineRange: Range<Int>) -> Range<Int>? {
+        guard let t = trimmedRange(lineRange) else { return nil }
+        if storage.ascii(at: t.upperBound - 1) == FC.comma {
+            let end = trimEnd(from: t.lowerBound, to: t.upperBound - 1)
+            return t.lowerBound < end ? t.lowerBound..<end : nil
+        }
+        return t
+    }
+
+    private func isAtRule(_ range: Range<Int>) -> Bool {
+        storage.ascii(at: range.lowerBound) == FC.at
+    }
+
+    private func isCssIdentStart(at index: Int) -> Bool {
+        if let b = storage.ascii(at: index) {
+            return b.isAsciiAlpha || b == FC.underscore || b == FC.minus
+        }
+        return isCssIdentPart(at: index)
+    }
+
+    private func isCssIdentPart(at index: Int) -> Bool {
+        if let b = storage.ascii(at: index) {
+            return b.isAsciiAlpha || b.isAsciiDigit || b == FC.underscore || b == FC.minus
+        }
+        return storage.skip(in: index..<(index + 1), allowed: _identifierBytes,
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func isDeclarationColon(lineStart: Int, colonIndex: Int) -> Bool {
+        let range = lineStart..<colonIndex
+        let semicolon = storage.find(";", in: range, direction: .backward)?.upperBound ?? lineStart
+        let brace = storage.find("{", in: range, direction: .backward)?.upperBound ?? lineStart
+        let segStart = max(semicolon, brace)
+
+        // '(' 等を含む箇所は従来通り宣言としない。
+        return storage.skip(in: segStart..<colonIndex, allowed: _declarationBytes,
+                            includeNonASCII: true, direction: .forward)?.upperBound == colonIndex
+    }
+
+    private func propertyNameRange(lineStart: Int, colonIndex: Int) -> Range<Int>? {
+        let right = trimEnd(from: lineStart, to: colonIndex)
+        if right <= lineStart { return nil }
+
+        let left = storage.skip(in: lineStart..<right, allowed: _identifierBytes,
+                                includeNonASCII: true, direction: .backward)?.lowerBound ?? right
         if left >= right { return nil }
-
-        if bytes[left] == FC.minus && (left + 1) >= right { return nil }
+        if storage.ascii(at: left) == FC.minus && left + 1 >= right { return nil }
         return left..<right
     }
 
-    private func detectAtRuleLineHead(_ bytes: [UInt8], lineStart: Int, lineEnd: Int) -> Int? {
-        var i = lineStart
-        while i < lineEnd && (bytes[i] == FC.space || bytes[i] == FC.tab) { i += 1 }
-        if i >= lineEnd { return nil }
-        if bytes[i] != FC.at { return nil }
-        return i
+    private func detectAtRuleLineHead(lineStart: Int, lineEnd: Int) -> Int? {
+        let i = skipSpaces(from: lineStart, to: lineEnd)
+        return i < lineEnd && storage.ascii(at: i) == FC.at ? i : nil
     }
 
-    private func isFeatureQueryAtRule(_ skeleton: KSkeletonString, atIndex: Int, lineEnd: Int) -> Bool {
-        let end1 = atIndex + _tokenAtMedia.count
-        if end1 <= lineEnd {
-            let r1 = atIndex..<end1
-            if skeleton.compare(word: _tokenAtMedia, in: r1) == 0 { return true }
+    private func isFeatureQueryAtRule(atIndex: Int, lineEnd: Int) -> Bool {
+        for token in [_tokenAtMedia, _tokenAtSupports, _tokenAtContainer] {
+            let end = atIndex + token.utf8.count
+            if end <= lineEnd, storage.compare(atIndex..<end, with: token) == 0 { return true }
         }
-
-        let end2 = atIndex + _tokenAtSupports.count
-        if end2 <= lineEnd {
-            let r2 = atIndex..<end2
-            if skeleton.compare(word: _tokenAtSupports, in: r2) == 0 { return true }
-        }
-
-        let end3 = atIndex + _tokenAtContainer.count
-        if end3 <= lineEnd {
-            let r3 = atIndex..<end3
-            if skeleton.compare(word: _tokenAtContainer, in: r3) == 0 { return true }
-        }
-
         return false
     }
 
-    private func paintFeatureQueryNames(_ bytes: [UInt8],
-                                       lineStart: Int,
-                                       lineEnd: Int,
+    private func paintFeatureQueryNames(lineStart: Int, lineEnd: Int,
                                        emit: (Range<Int>, KFunctionalColor) -> Void) {
-        // 文字列/コメントはこの段では見ない（@media等の見出し行は大抵プレーン）
-        // (...) の中で "ident:" になっている ident を .variable で塗る
+        // 従来同様、括弧内の ident: を対象とする（文字列・コメントは区別しない）。
         var i = lineStart
-        while i < lineEnd {
-            if bytes[i] == FC.leftParen {
-                // ')' までの範囲で ':' を探す（複数個あり得る）
-                var j = i + 1
-                while j < lineEnd && bytes[j] != FC.rightParen {
-                    if bytes[j] == FC.colon {
-                        if let r = propertyNameRange(bytes, lineStart: i + 1, colonIndex: j) {
-                            emit(r, .variable)
-                        }
-                    }
-                    j += 1
+        while let open = storage.scan(in: i..<lineEnd, targets: [FC.leftParen], escape: nil) {
+            let start = open.index + 1
+            i = start
+            while i < lineEnd {
+                guard let hit = storage.scan(in: i..<lineEnd, targets: [FC.colon, FC.rightParen],
+                                             escape: nil) else {
+                    i = lineEnd
+                    break
                 }
-                i = j
-                continue
+                i = hit.index + 1
+                if hit.ascii == FC.rightParen { break }
+                if let r = propertyNameRange(lineStart: start, colonIndex: hit.index) {
+                    emit(r, .variable)
+                }
             }
-            i += 1
         }
+    }
+
+    private func matchesKeyword(in range: Range<Int>) -> Bool {
+        // 基底クラスのキーワード表はUTF-8バイト順に整列済み。
+        // 文字列実体を比較し、同じ二分探索を維持する。
+        var lo = 0
+        var hi = _keywordTexts.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let cmp = storage.compare(range, with: _keywordTexts[mid]) else { return false }
+            if cmp == 0 { return true }
+            if cmp < 0 { hi = mid }
+            else { lo = mid + 1 }
+        }
+        return false
     }
 
     private func parseLine(lineRange: Range<Int>,
                            startState: KEndState,
-                           keywords: [[UInt8]]?,
+                           paintKeywords: Bool,
                            emit: (Range<Int>, KFunctionalColor) -> Void) -> KEndState {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
         let start = lineRange.lowerBound
         let end = lineRange.upperBound
         if start >= end { return startState }
 
         @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func isEscaped(at index: Int, lineStart: Int) -> Bool {
-            if index <= lineStart { return false }
-            var backslashCount = 0
-            var j = index - 1
-            while j >= lineStart && bytes[j] == FC.backSlash {
-                backslashCount += 1
-                if j == 0 { break }
-                j -= 1
-            }
-            return (backslashCount & 1) == 1
+        func scanIdentifier(from first: Int) -> Int {
+            storage.skip(in: (first + 1)..<end, allowed: _identifierBytes, includeNonASCII: true,
+                         direction: .forward)?.upperBound ?? (first + 1)
         }
 
         @inline(__always)
-        func findBlockCommentEnd(from i0: Int) -> Int? {
-            var i = i0
-            while i + 1 < end {
-                if bytes[i] == FC.asterisk && bytes[i + 1] == FC.slash {
-                    return i
-                }
+        func scanDigits(from first: Int) -> Int {
+            storage.skip(in: first..<end, allowed: _digits, includeNonASCII: false,
+                         direction: .forward)?.upperBound ?? first
+        }
+
+        @inline(__always)
+        func scanNumberBody(from first: Int) -> Int {
+            var i = first
+            if storage.ascii(at: i) == FC.period {
                 i += 1
-            }
-            return nil
-        }
-
-        @inline(__always)
-        func scanIdentifier(from i0: Int) -> Int {
-            var i = i0 + 1
-            while i < end && isCssIdentPart(bytes[i]) { i += 1 }
-            return i
-        }
-
-        @inline(__always)
-        func scanNumberBody(from i0: Int) -> Int {
-            var i = i0
-            if bytes[i] == FC.period {
-                i += 1
-                while i < end && bytes[i].isAsciiDigit { i += 1 }
             } else {
-                while i < end && bytes[i].isAsciiDigit { i += 1 }
-                if i < end && bytes[i] == FC.period {
-                    i += 1
-                    while i < end && bytes[i].isAsciiDigit { i += 1 }
-                }
+                i = scanDigits(from: i)
+                if i < end, storage.ascii(at: i) == FC.period { i += 1 }
+                else { return i }
             }
-            return i
+            return scanDigits(from: i)
         }
 
         @inline(__always)
-        func scanUnit(from i0: Int) -> Int {
-            var i = i0
-            while i < end && isUnitChar(bytes[i]) { i += 1 }
-            return i
+        func scanUnit(from first: Int) -> Int {
+            // 非ASCIIも従来の単位トークンの範囲に含める。
+            storage.skip(in: first..<end, allowed: _unitBytes, includeNonASCII: true,
+                         direction: .forward)?.upperBound ?? first
         }
 
         @inline(__always)
         func scanHex(afterSharp sharpIndex: Int) -> Int? {
-            var i = sharpIndex + 1
-            var count = 0
-            while i < end && isAsciiHexDigit(bytes[i]) {
-                count += 1
-                if count > 8 { break }
-                i += 1
-            }
-            if count == 3 || count == 4 || count == 6 || count == 8 {
-                return sharpIndex + 1 + count
-            }
-            return nil
+            let first = sharpIndex + 1
+            let limit = min(end, first + 9)
+            let count = storage.skip(in: first..<limit, allowed: _hexDigits, includeNonASCII: false,
+                                     direction: .forward)?.count ?? 0
+            return [3, 4, 6, 8].contains(count) ? first + count : nil
         }
 
         var braceDepth = startState.braceDepth
@@ -1024,123 +696,74 @@ final class KSyntaxParserCss: KSyntaxParser {
         // 継続中の block comment / string
         switch startState {
         case .inBlockComment:
-            if let close = findBlockCommentEnd(from: i) {
-                emit(start..<(close + 2), .comment)
-                i = close + 2
-            } else {
+            guard let close = blockCommentEnd(from: i, to: end) else {
                 emit(start..<end, .comment)
                 return startState
             }
+            emit(start..<close, .comment)
+            i = close
 
-        case .inSingleQuote:
-            var j = i
-            while j < end {
-                if bytes[j] == FC.singleQuote && !isEscaped(at: j, lineStart: start) {
-                    emit(start..<(j + 1), .string)
-                    i = j + 1
-                    break
-                }
-                j += 1
-            }
-            if j >= end {
+        case .inSingleQuote, .inDoubleQuote:
+            let quote: UInt8
+            if case .inSingleQuote = startState { quote = FC.singleQuote }
+            else { quote = FC.doubleQuote }
+            guard let close = quoteEnd(quote, from: i, to: end) else {
                 emit(start..<end, .string)
                 return startState
             }
-
-        case .inDoubleQuote:
-            var j = i
-            while j < end {
-                if bytes[j] == FC.doubleQuote && !isEscaped(at: j, lineStart: start) {
-                    emit(start..<(j + 1), .string)
-                    i = j + 1
-                    break
-                }
-                j += 1
-            }
-            if j >= end {
-                emit(start..<end, .string)
-                return startState
-            }
+            emit(start..<close, .string)
+            i = close
 
         case .neutral:
             break
         }
 
-        // @media/@supports/@container の括弧内 ident: を feature として塗る（braceDepth==0 のまま）
-        if let atIndex = detectAtRuleLineHead(bytes, lineStart: start, lineEnd: end) {
-            if isFeatureQueryAtRule(skeleton, atIndex: atIndex, lineEnd: end) {
-                paintFeatureQueryNames(bytes, lineStart: start, lineEnd: end, emit: emit)
-            }
+        // @media/@supports/@container の括弧内 ident: を feature として塗る。
+        if let atIndex = detectAtRuleLineHead(lineStart: start, lineEnd: end),
+           isFeatureQueryAtRule(atIndex: atIndex, lineEnd: end) {
+            paintFeatureQueryNames(lineStart: start, lineEnd: end, emit: emit)
         }
 
-        // 宣言ブロック内の「プロパティ名」を文脈で塗る（1行につき最初の宣言だけ）
+        // 宣言ブロック内の最初のプロパティ名だけを文脈で塗る。
         if braceDepth > 0 {
             var c = i
-            var didPaintProperty = false
-            while c < end && !didPaintProperty {
-                let b = bytes[c]
-                if b == FC.slash && (c + 1) < end && bytes[c + 1] == FC.asterisk { break }
-                if b == FC.singleQuote || b == FC.doubleQuote { break }
-
-                if b == FC.colon {
-                    if isDeclarationColon(bytes, lineStart: start, colonIndex: c),
-                       let pr = propertyNameRange(bytes, lineStart: start, colonIndex: c) {
-                        // プロパティは .keyword だと numeric と同系に見えることがあるので .variable に逃がす
-                        emit(pr, .variable)
-                    }
-                    didPaintProperty = true
-                    break
+            let targets = [FC.slash, FC.singleQuote, FC.doubleQuote, FC.colon]
+            while let hit = storage.scan(in: c..<end, targets: targets, escape: nil) {
+                c = hit.index
+                if hit.ascii == FC.slash {
+                    if c + 1 < end, storage.ascii(at: c + 1) == FC.asterisk { break }
+                    c += 1
+                    continue
                 }
-                c += 1
+                if hit.ascii == FC.colon,
+                   isDeclarationColon(lineStart: start, colonIndex: c),
+                   let pr = propertyNameRange(lineStart: start, colonIndex: c) {
+                    emit(pr, .variable)
+                }
+                break
             }
         }
 
-        // 残り走査
         while i < end {
-            let b = bytes[i]
+            let b = storage.ascii(at: i)
 
-            if b == FC.slash && (i + 1) < end && bytes[i + 1] == FC.asterisk {
-                if let close = findBlockCommentEnd(from: i + 2) {
-                    emit(i..<(close + 2), .comment)
-                    i = close + 2
-                    continue
-                } else {
+            if b == FC.slash && i + 1 < end && storage.ascii(at: i + 1) == FC.asterisk {
+                guard let close = blockCommentEnd(from: i + 2, to: end) else {
                     emit(i..<end, .comment)
                     return .inBlockComment(braceDepth: braceDepth)
                 }
-            }
-
-            if b == FC.singleQuote {
-                var j = i + 1
-                while j < end {
-                    if bytes[j] == FC.singleQuote && !isEscaped(at: j, lineStart: start) {
-                        emit(i..<(j + 1), .string)
-                        i = j + 1
-                        break
-                    }
-                    j += 1
-                }
-                if j >= end {
-                    emit(i..<end, .string)
-                    return .inSingleQuote(braceDepth: braceDepth)
-                }
+                emit(i..<close, .comment)
+                i = close
                 continue
             }
 
-            if b == FC.doubleQuote {
-                var j = i + 1
-                while j < end {
-                    if bytes[j] == FC.doubleQuote && !isEscaped(at: j, lineStart: start) {
-                        emit(i..<(j + 1), .string)
-                        i = j + 1
-                        break
-                    }
-                    j += 1
-                }
-                if j >= end {
+            if let quote = b, quote == FC.singleQuote || quote == FC.doubleQuote {
+                guard let close = quoteEnd(quote, from: i + 1, to: end) else {
                     emit(i..<end, .string)
-                    return .inDoubleQuote(braceDepth: braceDepth)
+                    return quote == FC.singleQuote ? .inSingleQuote(braceDepth: braceDepth) : .inDoubleQuote(braceDepth: braceDepth)
                 }
+                emit(i..<close, .string)
+                i = close
                 continue
             }
 
@@ -1155,97 +778,59 @@ final class KSyntaxParserCss: KSyntaxParser {
                 continue
             }
 
-            if b == FC.numeric {
-                if let hexEnd = scanHex(afterSharp: i) {
-                    emit(i..<hexEnd, .number)
-                    i = hexEnd
-                    continue
-                }
-            }
-            
-            // unicode-range の "U+xxxx-xxxx" 等は数値として扱わない（誤認識回避）
-            if b == 85 /* 'U' */ {
-                let next = i + 1
-                if next < end, bytes[next] == FC.plus {
-                    // "U+" を見たら、このトークン（識別子相当）を飛ばす
-                    // 例: U+0000-00FF, U+0131
-                    var j = next + 1
-                    while j < end {
-                        let c = bytes[j]
-                        if c == FC.space || c == FC.tab || c == FC.comma || c == FC.semicolon || c == FC.rightParen {
-                            break
-                        }
-                        j += 1
-                    }
-                    i = j
-                    continue
-                }
-            }
-
-            // -20px / -0.5rem などの先頭 '-' を数値として扱う
-            if b == FC.minus {
-                let next = i + 1
-                if next < end {
-                    let nb = bytes[next]
-                    if nb.isAsciiDigit || (nb == FC.period && (next + 1) < end && bytes[next + 1].isAsciiDigit) {
-                        let s = i
-                        let bodyEnd = scanNumberBody(from: next)
-                        var e = bodyEnd
-                        if bodyEnd < end && isUnitChar(bytes[bodyEnd]) {
-                            e = scanUnit(from: bodyEnd)
-                        }
-                        if e > s {
-                            emit(s..<e, .number)
-                            i = e
-                            continue
-                        }
-                    }
-                }
-            }
-
-            if b.isAsciiDigit || (b == FC.period && (i + 1) < end && bytes[i + 1].isAsciiDigit) {
-                let s = i
-                let bodyEnd = scanNumberBody(from: i)
-                var e = bodyEnd
-                if bodyEnd < end && isUnitChar(bytes[bodyEnd]) {
-                    e = scanUnit(from: bodyEnd)
-                }
-                if e > s {
-                    emit(s..<e, .number)
-                    i = e
-                    continue
-                }
-            }
-
-            if isCssIdentStart(b) {
-                let s = i
-                let e = scanIdentifier(from: i)
-                let r = s..<e
-                if let kw = keywords {
-                    if skeleton.matches(words: kw, in: r) {
-                        emit(r, .keyword)
-                    }
-                }
-                i = e
+            if b == FC.numeric, let hexEnd = scanHex(afterSharp: i) {
+                emit(i..<hexEnd, .number)
+                i = hexEnd
                 continue
+            }
+
+            // unicode-range の "U+xxxx-xxxx" 等は数値として扱わない。
+            if b == 85, i + 1 < end, storage.ascii(at: i + 1) == FC.plus {
+                let targets = [FC.space, FC.tab, FC.comma, FC.semicolon, FC.rightParen]
+                i = storage.scan(in: (i + 2)..<end, targets: targets, escape: nil)?.index ?? end
+                continue
+            }
+
+            // -20px / -0.5rem などの先頭 '-' を数値として扱う。
+            if b == FC.minus, i + 1 < end {
+                let next = i + 1
+                let nb = storage.ascii(at: next)
+                if nb?.isAsciiDigit == true || (nb == FC.period && next + 1 < end &&
+                                               storage.ascii(at: next + 1)?.isAsciiDigit == true) {
+                    let numberEnd = scanUnit(from: scanNumberBody(from: next))
+                    emit(i..<numberEnd, .number)
+                    i = numberEnd
+                    continue
+                }
+            }
+
+            if b?.isAsciiDigit == true || (b == FC.period && i + 1 < end &&
+                                          storage.ascii(at: i + 1)?.isAsciiDigit == true) {
+                let numberEnd = scanUnit(from: scanNumberBody(from: i))
+                emit(i..<numberEnd, .number)
+                i = numberEnd
+                continue
+            }
+
+            if b?.isAsciiAlpha == true || b == FC.underscore || b == FC.minus || b == nil {
+                let r = storage.skip(in: i..<end, allowed: _identifierBytes,
+                                     includeNonASCII: true, direction: .forward) ?? (i..<i)
+                if !r.isEmpty {
+                    if paintKeywords, matchesKeyword(in: r) { emit(r, .keyword) }
+                    i = r.upperBound
+                    continue
+                }
             }
 
             if b == FC.at {
-                let s = i
                 let j = i + 1
-                if j < end && isCssIdentStart(bytes[j]) {
-                    let e = scanIdentifier(from: j)
-                    let r = s..<e
-                    if let kw = keywords {
-                        if skeleton.matches(words: kw, in: r) {
-                            emit(r, .keyword)
-                        }
-                    }
-                    i = e
+                if j < end, isCssIdentStart(at: j) {
+                    let identifierEnd = scanIdentifier(from: j)
+                    let r = i..<identifierEnd
+                    if paintKeywords, matchesKeyword(in: r) { emit(r, .keyword) }
+                    i = identifierEnd
                     continue
                 }
-                i += 1
-                continue
             }
 
             i += 1
