@@ -293,6 +293,10 @@
 				DEVELOPMENT_TEAM = XHJJM7YC9T;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/Ganpi/Libraries/libkindstring/include",
+					"$(SRCROOT)/Ganpi/Libraries/libkindstring/vendor/libgrapheme",
+				);
 				INFOPLIST_FILE = Ganpi/Resources/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Ganpi;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
@@ -309,6 +313,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "Ganpi/Libraries/Ganpi-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -326,6 +331,10 @@
 				DEVELOPMENT_TEAM = XHJJM7YC9T;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/Ganpi/Libraries/libkindstring/include",
+					"$(SRCROOT)/Ganpi/Libraries/libkindstring/vendor/libgrapheme",
+				);
 				INFOPLIST_FILE = Ganpi/Resources/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Ganpi;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
@@ -342,6 +351,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "Ganpi/Libraries/Ganpi-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
