@@ -704,24 +704,17 @@ class KSyntaxParser {
         _completionIsDirty = true
     }
 
-    // 言語によっては skeleton だけでは補完候補を復元できない。
-    var completionNeedsOriginalCharacters: Bool { false }
-
     func completionPrefixBytes(in range: Range<Int>) -> [UInt8]? {
-        Array(storage.skeletonString.bytes(in: range))
+        guard range.lowerBound >= 0, range.upperBound <= storage.count else { return nil }
+        return KCompletionSnapshot.prefixBytes(storage.string(in: range), characterCount: range.count)
     }
 
     func startCompletionCatalogBuildIfNeeded() {
         if !_completionIsDirty { return }
         if _completionIsBuilding { return }
 
-        // KSkeletonString はスレッドセーフではない前提で、メインスレッドでコピーを確定させる。
-        let skeleton = storage.skeletonString
-        let slice = skeleton.bytes(in: 0..<skeleton.count)
-        let bytes = Array(slice)
-        // ArraySlice は値型。必要なパーサにのみ編集前の不変スナップショットを渡す。
-        let originalCharacters: ArraySlice<Character>? = completionNeedsOriginalCharacters
-            ? storage.characterSlice : nil
+        // メインスレッドで不変スナップショットを確定する。候補生成はバックグラウンドで行う。
+        let snapshot = KCompletionSnapshot(characters: storage.characterSlice)
 
         _completionIsBuilding = true
         _completionIsDirty = false
@@ -734,10 +727,9 @@ class KSyntaxParser {
         _completionQueue.async { [weak self] in
             guard let self else { return }
 
-            let docCatalog = buildCompletionCatalog(bytes: bytes,
+            let docCatalog = buildCompletionCatalog(snapshot: snapshot,
                                                     minWordLength: minLen,
-                                                    maxWordLength: maxLen,
-                                                    originalCharacters: originalCharacters)
+                                                    maxWordLength: maxLen)
             let mergedCatalog = mergeSortedUniqueCatalogs(doc: docCatalog,
                                                           keywords: keywordCatalog,
                                                           completionWords: completionWordCatalog)
@@ -842,57 +834,11 @@ class KSyntaxParser {
     }
 
     // バックグラウンドから呼び出す。オーバーライド時も storage に触れないこと。
-    func buildCompletionCatalog(bytes: [UInt8],
+    func buildCompletionCatalog(snapshot: KCompletionSnapshot,
                                 minWordLength: Int,
-                                maxWordLength: Int,
-                                originalCharacters: ArraySlice<Character>?) -> [[UInt8]] {
-        if bytes.isEmpty { return [] }
-
-        var catalog: [[UInt8]] = []
-        catalog.reserveCapacity(4096)
-
-        var i = 0
-        while i < bytes.count {
-            let b = bytes[i]
-
-            if b.isIdentStartAZ_ {
-                var j = i + 1
-                while j < bytes.count && bytes[j].isIdentPartAZ09_ {
-                    j += 1
-                }
-
-                let len = j - i
-                if len >= minWordLength && len <= maxWordLength {
-                    catalog.append(Array(bytes[i..<j]))
-                }
-
-                i = j
-                continue
-            }
-
-            i += 1
-        }
-
-        if catalog.isEmpty { return [] }
-
-        catalog.sort { compareBytes($0, $1) < 0 }
-
-        // unique（隣接重複を除去）
-        var uniqueCatalog: [[UInt8]] = []
-        uniqueCatalog.reserveCapacity(catalog.count)
-
-        var prev: [UInt8]? = nil
-        for w in catalog {
-            if let prev {
-                if compareBytes(prev, w) == 0 { continue }
-            }
-            uniqueCatalog.append(w)
-            prev = w
-        }
-
-        return uniqueCatalog
+                                maxWordLength: Int) -> [[UInt8]] {
+        snapshot.defaultCatalog(minWordLength: minWordLength, maxWordLength: maxWordLength)
     }
-
 
 }
 

@@ -176,15 +176,6 @@ final class KSyntaxParserGo: KSyntaxParser {
         return true
     }
 
-    // 補完用の既存スナップショットはStage 2eで移行する。
-    private static func isIdentifierCharacter(_ byte: UInt8, original: Character,
-                                              atStart: Bool) -> Bool {
-        if byte != 0x61 {
-            return atStart ? byte.isIdentStartAZ_ : byte.isIdentPartAZ09_
-        }
-        return isIdentifierCharacter(original, atStart: atStart)
-    }
-
     override func wordRange(at index: Int) -> Range<Int>? {
         let count = storage.count
         let characters = storage.characterSlice
@@ -212,46 +203,28 @@ final class KSyntaxParserGo: KSyntaxParser {
         return containing(index) ?? containing(index - 1)
     }
 
-    override var completionNeedsOriginalCharacters: Bool { true }
-
-    // Swift と同様、補完は当面 ASCII に限定する。
-    private static func isASCII(_ characters: ArraySlice<Character>) -> Bool {
-        characters.allSatisfy { character in
-            character.unicodeScalars.count == 1
-                && (character.unicodeScalars.first?.value ?? 128) < 128
-        }
-    }
-
-    override func completionPrefixBytes(in range: Range<Int>) -> [UInt8]? {
-        guard let original = storage[range], Self.isASCII(original) else { return nil }
-        return super.completionPrefixBytes(in: range)
-    }
-
     // バックグラウンドで実行されるため storage には触れない。
-    // 不変のスナップショットだけから補完候補を作る。
-    override func buildCompletionCatalog(bytes: [UInt8],
+    override func buildCompletionCatalog(snapshot: KCompletionSnapshot,
                                          minWordLength: Int,
-                                         maxWordLength: Int,
-                                         originalCharacters: ArraySlice<Character>?) -> [[UInt8]] {
-        guard let originalCharacters, originalCharacters.count == bytes.count else { return [] }
-        let base = originalCharacters.startIndex
+                                         maxWordLength: Int) -> [[UInt8]] {
         var catalog: Set<[UInt8]> = []
         var i = 0
 
         func isPart(at position: Int) -> Bool {
-            Self.isIdentifierCharacter(bytes[position], original: originalCharacters[base + position],
-                                       atStart: false)
+            if let byte = snapshot.ascii(at: position) { return byte.isIdentPartAZ09_ }
+            return Self.isIdentifierCharacter(snapshot.character(at: position), atStart: false)
         }
 
-        while i < bytes.count {
+        while i < snapshot.count {
             let start = i
-            let byte = bytes[i]
+            let byte = snapshot.ascii(at: i)
 
             // 数値リテラルの16進小数部や指数部を補完語にしない。
-            if byte.isAsciiDigit || (byte == FC.period && i + 1 < bytes.count && bytes[i + 1].isAsciiDigit) {
-                i = scanNumber(bytes: bytes, from: i, end: bytes.count)
+            if byte?.isAsciiDigit == true
+                || (byte == FC.period && snapshot.ascii(at: i + 1)?.isAsciiDigit == true) {
+                i = scanNumber(snapshot: snapshot, from: i, end: snapshot.count)
                 // 編集途中の不完全な数値についても後続の識別子部分を飛ばす。
-                while i < bytes.count, isPart(at: i) { i += 1 }
+                while i < snapshot.count, isPart(at: i) { i += 1 }
                 continue
             }
 
@@ -260,11 +233,11 @@ final class KSyntaxParserGo: KSyntaxParser {
                 continue
             }
             i += 1
-            while i < bytes.count, isPart(at: i) { i += 1 }
+            while i < snapshot.count, isPart(at: i) { i += 1 }
             let length = i - start
-            guard byte.isIdentStartAZ_, length >= minWordLength, length <= maxWordLength,
-                  Self.isASCII(originalCharacters[(base + start)..<(base + i)]) else { continue }
-            catalog.insert(Array(bytes[start..<i]))
+            guard byte?.isIdentStartAZ_ == true, length >= minWordLength, length <= maxWordLength,
+                  let bytes = snapshot.asciiBytes(in: start..<i) else { continue }
+            catalog.insert(bytes)
         }
 
         return catalog.sorted { $0.lexicographicallyPrecedes($1) }
@@ -509,7 +482,7 @@ final class KSyntaxParserGo: KSyntaxParser {
     // MARK: - 数値リテラル
 
     // Go の数値リテラルを走査する。編集中の不完全な表記も許容する。
-    private func scanNumber(bytes: [UInt8], from start: Int, end: Int) -> Int {
+    private func scanNumber(snapshot: KCompletionSnapshot, from start: Int, end: Int) -> Int {
         func isDigit(_ byte: UInt8, radix: Int) -> Bool {
             if byte.isAsciiDigit { return Int(byte - 0x30) < radix }
             return radix == 16 && ((0x41...0x46).contains(byte) || (0x61...0x66).contains(byte))
@@ -517,13 +490,14 @@ final class KSyntaxParserGo: KSyntaxParser {
 
         func scanDigits(from index: Int, radix: Int) -> Int {
             var j = index
-            while j < end, isDigit(bytes[j], radix: radix) || bytes[j] == FC.underscore {
+            while j < end, let byte = snapshot.ascii(at: j),
+                  isDigit(byte, radix: radix) || byte == FC.underscore {
                 j += 1
             }
             return j
         }
 
-        return scanNumber(from: start, end: end, asciiAt: { bytes[$0] },
+        return scanNumber(from: start, end: end, asciiAt: { snapshot.ascii(at: $0) },
                           scanDigits: { scanDigits(from: $0, radix: $1) })
     }
 

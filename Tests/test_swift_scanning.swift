@@ -100,10 +100,14 @@ class KSyntaxParser {
     var completionNeedsOriginalCharacters: Bool { false }
     func completionPrefixBytes(in range: Range<Int>) -> [UInt8]? {
         guard range.lowerBound >= 0, range.upperBound <= storage.count else { return nil }
-        return Array(storage.skeletonString.bytes(in: range))
+        return KCompletionSnapshot.prefixBytes(storage.string(in: range), characterCount: range.count)
     }
+    // 旧パーサーとの比較にのみ旧シグネチャを残す。
     func buildCompletionCatalog(bytes: [UInt8], minWordLength: Int, maxWordLength: Int,
                                 originalCharacters: ArraySlice<Character>?) -> [[UInt8]] { [] }
+    func buildCompletionCatalog(snapshot: KCompletionSnapshot, minWordLength: Int, maxWordLength: Int) -> [[UInt8]] {
+        snapshot.defaultCatalog(minWordLength: minWordLength, maxWordLength: maxWordLength)
+    }
     func ensureUpToDate(for range: Range<Int>) {}
     func attributes(in range: Range<Int>, tabWidth: Int) -> [KAttributedSpan] { [] }
     func outline(in range: Range<Int>?) -> [KOutlineItem] { [] }
@@ -282,8 +286,8 @@ struct KSwiftScanningTests {
         let original = storage.characterSlice
         check(old.buildCompletionCatalog(bytes: bytes, minWordLength: 2, maxWordLength: 32,
                                          originalCharacters: original)
-              == new.buildCompletionCatalog(bytes: bytes, minWordLength: 2, maxWordLength: 32,
-                                            originalCharacters: original), "Completion catalog mismatch")
+              == new.buildCompletionCatalog(snapshot: KCompletionSnapshot(characters: original),
+                                            minWordLength: 2, maxWordLength: 32), "Completion catalog mismatch")
     }
 
     static func editTests() {

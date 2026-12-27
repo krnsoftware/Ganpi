@@ -255,51 +255,33 @@ final class KSyntaxParserSwift: KSyntaxParser {
         return containing(index) ?? containing(index - 1)
     }
 
-    override var completionNeedsOriginalCharacters: Bool { true }
-
-    // 非ASCII文字を a に置換した skeleton から補完語を作らない。
-    // Unicode 識別子の選択範囲は近似的に扱うが、補完は当面 ASCII に限定する。
-    private static func isASCII(_ characters: ArraySlice<Character>) -> Bool {
-        characters.allSatisfy { character in
-            character.unicodeScalars.count == 1
-                && (character.unicodeScalars.first?.value ?? 128) < 128
-        }
-    }
-
-    override func completionPrefixBytes(in range: Range<Int>) -> [UInt8]? {
-        guard let original = storage[range], Self.isASCII(original) else { return nil }
-        return super.completionPrefixBytes(in: range)
-    }
-
     // バックグラウンドで実行される。storage には触れず、不変のスナップショットだけを参照する。
-    override func buildCompletionCatalog(bytes: [UInt8],
+    override func buildCompletionCatalog(snapshot: KCompletionSnapshot,
                                          minWordLength: Int,
-                                         maxWordLength: Int,
-                                         originalCharacters: ArraySlice<Character>?) -> [[UInt8]] {
-        guard let originalCharacters, originalCharacters.count == bytes.count else { return [] }
-        let base = originalCharacters.startIndex
+                                         maxWordLength: Int) -> [[UInt8]] {
         var catalog: Set<[UInt8]> = []
         var i = 0
 
-        while i < bytes.count {
+        while i < snapshot.count {
             let start = i
-            let byte = bytes[i]
+            let byte = snapshot.ascii(at: i)
             let prefix = Self.isWordPrefix(byte) ? byte : nil
             let coreStart = prefix == nil ? i : i + 1
 
             // 数値から始まる英数字列もまとめて飛ばす（16進数などを単語にしない）。
-            guard coreStart < bytes.count, bytes[coreStart].isIdentPartAZ09_ else {
+            guard coreStart < snapshot.count, snapshot.isApproximateIdentifierPart(at: coreStart) else {
                 i += 1
                 continue
             }
             i = coreStart + 1
-            while i < bytes.count, bytes[i].isIdentPartAZ09_ { i += 1 }
+            while i < snapshot.count, snapshot.isApproximateIdentifierPart(at: i) { i += 1 }
 
             let length = i - start
-            guard Self.isWordStart(bytes[coreStart], prefix: prefix),
+            guard let coreByte = snapshot.ascii(at: coreStart),
+                  Self.isWordStart(coreByte, prefix: prefix),
                   length >= minWordLength, length <= maxWordLength,
-                  Self.isASCII(originalCharacters[(base + start)..<(base + i)]) else { continue }
-            catalog.insert(Array(bytes[start..<i]))
+                  let bytes = snapshot.asciiBytes(in: start..<i) else { continue }
+            catalog.insert(bytes)
         }
 
         return catalog.sorted { $0.lexicographicallyPrecedes($1) }
