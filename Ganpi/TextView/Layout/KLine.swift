@@ -771,12 +771,12 @@ final class KLines: CustomStringConvertible {
         guard let layoutManager = _layoutManager else { log("#01"); return }
         guard let layoutRects = layoutManager.makeLayoutRects() else { log("#02"); return }
         
-        let skeleton = textStorageRef.skeletonString
+        let textCount = textStorageRef.count
         
         // storageが空だった場合は空行を追加するのみ。
-        if textStorageRef.count == 0 { setLinesEmpty(); return }
+        if textCount == 0 { setLinesEmpty(); return }
         
-        var addedCharacterRange = 0..<textStorageRef.count
+        var addedCharacterRange = 0..<textCount
         var removedSoftLineRange = 0..<_lines.count
         
         if let info = info {
@@ -808,27 +808,17 @@ final class KLines: CustomStringConvertible {
             let endIndex = lastHardLineStartIndex + softCount
             removedSoftLineRange = startHardLineArrayIndex..<endIndex
             
-            var lower = info.range.lowerBound
-            var upper = info.range.lowerBound + info.insertedCount
-            
-            // 前方：行頭まで戻る
-            while lower > 0 {
-                if skeleton.bytes[lower - 1] == FC.lf { break }
-                lower -= 1
-            }
-            
-            // 後方：行末（改行を含めた直後）まで進む
-            while upper < skeleton.bytes.count {
-                //if characters[upper] == newLineCharacter {
-                if skeleton.bytes[upper] == FC.lf {
-                    upper += 1 // 改行そのものも範囲に含める
-                    break
-                }
-                upper += 1
-            }
-            
+            let startIndex = info.range.lowerBound
+            let endIndexOfInsertion = startIndex + info.insertedCount
+
+            // 編集後の物理行の範囲をKTextStorageの行インデックスから取得する。
+            let firstLine = textStorageRef.lineIndex(at: startIndex)
+            let lastLine = textStorageRef.lineIndex(at: endIndexOfInsertion)
+            let lower = textStorageRef.lineRange(atLineIndex: firstLine).lowerBound
+            let lineEnd = textStorageRef.lineRange(atLineIndex: lastLine).upperBound
+            let upper = lineEnd < textCount ? lineEnd + 1 : textCount
             addedCharacterRange = lower..<upper
-            
+
             DispatchQueue.concurrentPerform(iterations: _lines.count - removedSoftLineRange.upperBound) { i in
                 let line = _lines[removedSoftLineRange.upperBound + i]
                 line.shiftRange(by: info.insertedCount - info.range.count)
@@ -837,25 +827,15 @@ final class KLines: CustomStringConvertible {
         }
         
         
-        // その領域の文字列に含まれる行の領域の配列を得る。
-        var lineRanges:[Range<Int>] = []
-        var start = addedCharacterRange.lowerBound
-        for i in addedCharacterRange {
-            //if characters[i] == newLineCharacter {
-            if skeleton.bytes[i] == FC.lf {
-                if start < i {
-                    lineRanges.append(start..<i)
-                } else {
-                    lineRanges.append(start..<start)
-                }
-                start = i + 1
-            }
+        // 改行を含まない物理行の範囲を取得する。末尾の空行は従来どおり後で追加する。
+        var lineRanges: [Range<Int>] = []
+        if !addedCharacterRange.isEmpty {
+            let firstLine = textStorageRef.lineIndex(at: addedCharacterRange.lowerBound)
+            let lastLine = textStorageRef.lineIndex(at: addedCharacterRange.upperBound - 1)
+            lineRanges = (firstLine...lastLine).map { textStorageRef.lineRange(atLineIndex: $0) }
         }
-        if start < addedCharacterRange.upperBound {
-            lineRanges.append(start..<addedCharacterRange.upperBound)
-        }
-        
-        
+
+
         // 並列処理を導入する。15000行のデータで1200ms->460msに短縮。
         guard let newStartLine = lineAt(characterIndex: addedCharacterRange.lowerBound) else { log("#10"); return }
         
@@ -880,8 +860,8 @@ final class KLines: CustomStringConvertible {
         guard let newLastLine = _lines.last else { log("#11"); return }
         
         // 最後の文字が改行で、かつ最後のKLineが末尾に達していなければ空行を追加
-        if skeleton.bytes.last == FC.lf && newLastLine.range.upperBound < skeleton.bytes.count {
-            let emptyLine = layoutManager.makeEmptyLine(index: skeleton.bytes.count, hardLineIndex: newLastLine.hardLineIndex + 1)
+        if textStorageRef.ascii(at: textCount - 1) == FC.lf && newLastLine.range.upperBound < textCount {
+            let emptyLine = layoutManager.makeEmptyLine(index: textCount, hardLineIndex: newLastLine.hardLineIndex + 1)
             _lines.append(emptyLine)
         }
         

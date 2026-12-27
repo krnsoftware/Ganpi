@@ -27,27 +27,15 @@ class KTextParagraph {
     let range: Range<Int>
     
     static func leadingWhitespaceWidth(storage: KTextStorageReadable, range: Range<Int>, tabWidth: Int) -> Int {
-        let skeleton = storage.skeletonString
-        var whitespaceWidth = 0
-        var isInLeadingTabs = true
-        for i in range {
-            if skeleton[i] == FC.tab {
-                if isInLeadingTabs {
-                    whitespaceWidth += tabWidth
-                } else {
-                    whitespaceWidth += 1
-                }
-                continue
-            } else if skeleton[i] == FC.space {
-                whitespaceWidth += 1
-                isInLeadingTabs = false
-                continue
-            }
-            break
-        }
-        return whitespaceWidth
+        // 行頭の連続タブだけがtabWidth。最初のspace以降のtabも幅1。
+        let tabs = storage.skip(in: range, allowed: [FC.tab],
+                                includeNonASCII: false, direction: .forward)
+        let afterTabs = tabs?.upperBound ?? range.lowerBound
+        let rest = storage.skip(in: afterTabs..<range.upperBound, allowed: [FC.space, FC.tab],
+                                includeNonASCII: false, direction: .forward)
+        return (tabs?.count ?? 0) * tabWidth + (rest?.count ?? 0)
     }
-    
+
     init(storage: KTextStorageReadable, range: Range<Int>) {
         _storage = storage
         self.range = range
@@ -57,8 +45,8 @@ class KTextParagraph {
     
     // 行頭の連続するtab|spaceの範囲を返す。
     var leadingWhitespaceRange: Range<Int> {
-        let (spaces, tabs) = leadingSpacesAndTabs()
-        return range.lowerBound..<range.lowerBound + spaces + tabs
+        _storage.skip(in: range, allowed: [FC.space, FC.tab],
+                      includeNonASCII: false, direction: .forward) ?? (range.lowerBound..<range.lowerBound)
     }
     
     // spaceの幅に換算した行頭の連続するtab|spaceの幅を返す。
@@ -68,23 +56,23 @@ class KTextParagraph {
     
     // 行頭の連続するtab|spaceの個数を返す。
     func leadingSpacesAndTabs() -> (spaces:Int, tabs:Int) {
-        let skeleton = _storage.skeletonString
+        let head = leadingWhitespaceRange
         var spaces = 0
-        var tabs = 0
-        for i in range {
-            if skeleton[i] == FC.tab {
-                tabs += 1
-            } else if skeleton[i] == FC.space {
-                spaces += 1
-            } else {
-                break
-            }
+        var i = head.lowerBound
+        // 同じ空白文字の連続をまとめて数える。
+        while i < head.upperBound {
+            let byte = _storage.ascii(at: i)
+            guard let byte, byte == FC.space || byte == FC.tab,
+                  let run = _storage.skip(in: i..<head.upperBound, allowed: [byte],
+                                           includeNonASCII: false, direction: .forward),
+                  !run.isEmpty else { break }
+            if byte == FC.space { spaces += run.count }
+            i = run.upperBound
         }
-        return (spaces:spaces, tabs:tabs)
+        return (spaces: spaces, tabs: head.count - spaces)
     }
-    
-    
-    
+
+
     /// インデント内（右端は「外側」扱い）で、次/前のタブストップまでの差分を返す。
     /// - 規約: 行頭“連続タブ”のみタブストップ進行。spaceが出た後のtabは幅1。
     /// - ゾーン外や右端（=可視文字直前）では 1 を返す。
@@ -97,28 +85,9 @@ class KTextParagraph {
         let isInIndent = head.contains(index) || index == head.upperBound
         guard isInIndent else { return 1 }
 
-        // 行頭から index 手前までを描画規約通りに積算
-        let skeleton = _storage.skeletonString
-        var columns = 0
-        var inLeadingTabs = true
-        var cursor = range.lowerBound
-        while cursor < index, cursor < range.upperBound {
-            let ch = skeleton[cursor]
-            if ch == FC.tab {
-                if inLeadingTabs {
-                    let rem = columns % tabWidth
-                    columns += (rem == 0) ? tabWidth : (tabWidth - rem)
-                } else {
-                    columns += 1
-                }
-            } else if ch == FC.space {
-                columns += 1
-                inLeadingTabs = false
-            } else {
-                break
-            }
-            cursor += 1
-        }
+        // 行頭から index 手前までを描画規約通りに積算する。
+        let columns = Self.leadingWhitespaceWidth(storage: _storage,
+                                                   range: range.lowerBound..<index, tabWidth: tabWidth)
 
         let rem = columns % tabWidth
         switch direction {

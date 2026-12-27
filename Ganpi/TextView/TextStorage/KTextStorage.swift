@@ -649,34 +649,23 @@ final class KTextStorage: KTextStorageProtocol {
     func attributedString(for range: Range<Int>,
                           tabWidth: Int? = nil,
                           withoutColors: Bool = false) -> NSAttributedString? {
-        // 1) Character slice (indices are character-based and match skeleton indices)
+        // 1) Character slice
         guard let slice = self[range] else { return nil }
-        
-        // 2) Detect tabs on skeleton and build output buffer with tab->space (except leading tabs)
-        let skel = skeletonString.bytes(in: range) // 1 char == 1 byte ('a' for non-ASCII)
+
+        // 2) 描画用バッファを作る。行頭の連続タブのみ残し、以降のタブをspaceに置換する。
         var buffer: [Character] = []
         buffer.reserveCapacity(slice.count)
-        
+
         var leadingTabsDone = false
-        var iSkel = skel.startIndex
-        var iChar = slice.startIndex
-        while iSkel < skel.endIndex {
-            let ch = slice[iChar]
-            let isTab = (skel[iSkel] == FC.tab)
-            if !leadingTabsDone {
-                if isTab {
-                    buffer.append(ch)            // keep leading tabs
-                } else {
-                    leadingTabsDone = true
-                    buffer.append(isTab ? " " : ch)
-                }
+        for ch in slice {
+            if ch == "\t" {
+                buffer.append(leadingTabsDone ? " " : ch)
             } else {
-                buffer.append(isTab ? " " : ch)  // replace later tabs with space
+                leadingTabsDone = true
+                buffer.append(ch)
             }
-            slice.formIndex(after: &iChar)
-            iSkel &+= 1
         }
-        
+
         // 3) Base attributes (font + default color + optional paragraph style)
         // カーニング等が有効だと、約物（例：「。」）の直後境界が後続文字で揺れることがあるため、
         // caret/offset の安定性を優先して明示的に無効化する。
