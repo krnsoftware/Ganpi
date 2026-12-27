@@ -1012,9 +1012,7 @@ extension KTextView {
         guard let string = panel.color.toHexString(includeAlpha: panel.showsAlpha) else { log("string is nil.", from:self); return }
         //guard let storage = textStorage as? KTextStorageProtocol else { log("textstorage is not writable.", from:self); return }
         
-        let selection = selectionRange
-        textStorage.replaceString(in: selection, with: string)
-        selectionRange = selection.lowerBound..<selection.lowerBound + string.count
+        selectedString = string
     }
     
     // MARK: - Unicode Normalization.
@@ -1126,8 +1124,8 @@ extension KTextView {
             result += textStorage.string(in: segmentStart..<selection.upperBound)
         }
         
-        textStorage.replaceString(in: selection, with: result)
-        selectionRange = selection.lowerBound..<selection.lowerBound + result.count
+        guard let edit = replaceText(in: selection, with: result) else { return }
+        selectionRange = edit.insertedRange
     }
     
     @IBAction func unescapeXmlEntityReferences(_ sender: Any?) {
@@ -1183,8 +1181,8 @@ extension KTextView {
             result += textStorage.string(in: segmentStart..<selection.upperBound)
         }
         
-        textStorage.replaceString(in: selection, with: result)
-        selectionRange = selection.lowerBound..<selection.lowerBound + result.count
+        guard let edit = replaceText(in: selection, with: result) else { return }
+        selectionRange = edit.insertedRange
     }
     
     private func decodeXmlEntityReference(_ entityString: String) -> String? {
@@ -1309,14 +1307,14 @@ extension KTextView {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds] // 高精度。不要なら後者を外す
         let nowString = formatter.string(from: Date())
         
-        textStorage.replaceString(in: selectionRange, with: nowString)
+        replaceText(in: selectionRange, with: nowString)
         // caret移動は自動
     }
     
     /// ランダムUUID（v4相当）を挿入。小文字・ハイフンあり。
     @IBAction func insertUUID(_ sender: Any?) {
         let uuid = UUID().uuidString.lowercased()
-        textStorage.replaceString(in: selectionRange, with: uuid)
+        replaceText(in: selectionRange, with: uuid)
         // caret移動は自動
     }
     

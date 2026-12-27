@@ -106,6 +106,7 @@ protocol KTextStorageReadable: KTextStorageCommon {
     func stringIfValid(in range: Range<Int>) -> String?
     func completionSnapshot() -> KCompletionSnapshot
     func utf16Boundaries(in range: Range<Int>) -> [Int]?
+    func rangeCoveringUTF8Bytes(_ byteRange: Range<Int>) -> Range<Int>?
 
     // 文字単位の検索・比較・字句走査。Skeletonの表現には依存しない。
     func ascii(at index: Int) -> UInt8?
@@ -322,6 +323,10 @@ final class KTextStorage: KTextStorageProtocol {
 
     func utf16Boundaries(in range: Range<Int>) -> [Int]? {
         try? _indexed.utf16Boundaries(in: range)
+    }
+
+    func rangeCoveringUTF8Bytes(_ byteRange: Range<Int>) -> Range<Int>? {
+        try? _indexed.rangeCoveringUTF8Bytes(byteRange)
     }
 
     var invisibleCharacters: KInvisibleCharacters? {

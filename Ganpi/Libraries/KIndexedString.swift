@@ -49,6 +49,8 @@ final class KIndexedString {
         let oldRange: Range<Int>
         let newRange: Range<Int>
         let insertedRange: Range<Int>
+        // 入力されたUTF-8そのものの、編集後の文書内のバイト範囲。
+        let insertedByteRange: Range<Int>
         let startBoundary: Boundary
         let endBoundary: Boundary
         // 指定範囲の外側で再分割された文字の旧境界の対応。
@@ -307,6 +309,18 @@ final class KIndexedString {
         return Boundary(before: lower - 1, after: lower)
     }
 
+    // UTF-8バイト範囲を、それを覆う最小の書記素範囲へ変換する。
+    // 空範囲の場合は後方の境界へ丸め、空範囲のまま返す。
+    func rangeCoveringUTF8Bytes(_ byteRange: Range<Int>) throws -> Range<Int> {
+        guard byteRange.lowerBound >= 0, byteRange.upperBound <= byteCount else {
+            throw Failure.outOfRange
+        }
+        let end = boundary(at: byteRange.upperBound, in: 0..<count).after
+        if byteRange.isEmpty { return end..<end }
+        let start = boundary(at: byteRange.lowerBound, in: 0..<count).before
+        return start..<end
+    }
+
     private func editCoordinates(requestedRange: Range<Int>, oldRange: Range<Int>,
                                  newRange: Range<Int>, oldString: String,
                                  startByte: Int, removedBytes: Int,
@@ -315,6 +329,7 @@ final class KIndexedString {
         if requestedRange == oldRange {
             return EditCoordinates(requestedRange: requestedRange, oldRange: oldRange,
                                    newRange: newRange, insertedRange: newRange,
+                                   insertedByteRange: startByte..<(startByte + insertedBytes),
                                    startBoundary: Boundary(before: newRange.lowerBound, after: newRange.lowerBound),
                                    endBoundary: Boundary(before: newRange.upperBound, after: newRange.upperBound),
                                    _prefix: [], _suffix: [])
@@ -356,6 +371,7 @@ final class KIndexedString {
         // 拡張部分の再構築に失敗した場合も、adjustedIndexは実範囲の境界に退避する。
         return EditCoordinates(requestedRange: requestedRange, oldRange: oldRange,
                                newRange: newRange, insertedRange: insertedRange,
+                               insertedByteRange: startByte..<(startByte + insertedBytes),
                                startBoundary: start, endBoundary: end,
                                _prefix: prefix, _suffix: suffix)
     }

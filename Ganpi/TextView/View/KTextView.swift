@@ -890,7 +890,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         
         // 日本語入力中の場合はクリックに対応して変換を確定する。
         if hasMarkedText() {
-            textStorage.replaceString(in: selectionRange, with: markedText.string)
+            guard replaceText(in: selectionRange, with: markedText.string) != nil else { return }
             inputContext?.discardMarkedText()
             unmarkText()
             return
@@ -1328,21 +1328,39 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         if isSenderMyself && selectionRange.contains(dropIndex) { return false }
 
         if isOptionKeyPressed || !isSenderMyself { // .copy
-            textStorage.replaceString(in: dropIndex..<dropIndex, with: droppedString)
-            selectionRange = dropIndex..<dropIndex + droppedString.count
+            guard let edit = replaceText(in: dropIndex..<dropIndex, with: droppedString) else { return false }
+            selectionRange = edit.insertedRange
         } else { // .move
-            if isSenderMyself {
-                if dropIndex < selectionRange.lowerBound {
-                    textStorage.deleteCharacters(in: selectionRange)
-                    textStorage.replaceString(in: dropIndex..<dropIndex, with: droppedString)
-                    selectionRange = dropIndex..<dropIndex + droppedString.count
-                } else {
-                    let selectionLengh = selectionRange.upperBound - selectionRange.lowerBound
-                    textStorage.deleteCharacters(in: selectionRange)
-                    textStorage.replaceString(in: dropIndex - selectionLengh..<dropIndex - selectionLengh, with: droppedString)
-                    selectionRange = dropIndex - selectionLengh..<dropIndex - selectionLengh + droppedString.count
-                }
+            let selection = selectionRange
+            if selection.isEmpty || dropIndex == selection.upperBound { return true }
+
+            let movedString = textStorage.string(in: selection)
+            let delegate = NSApp.delegate as? AppDelegate
+            let previousDeleteBuffer = delegate?.deleteBuffer
+
+            // 移動を一回の編集にする。削除後に別の書記素へ結合したり、
+            // 挿入が失敗して元の文字列だけ失われたりすることを避ける。
+            let targetRange: Range<Int>
+            let replacement: String
+            let movedBytes: Range<Int>
+            if dropIndex < selection.lowerBound {
+                let intervening = textStorage.string(in: dropIndex..<selection.lowerBound)
+                targetRange = dropIndex..<selection.upperBound
+                replacement = movedString + intervening
+                movedBytes = 0..<movedString.utf8.count
+            } else {
+                let intervening = textStorage.string(in: selection.upperBound..<dropIndex)
+                targetRange = selection.lowerBound..<dropIndex
+                replacement = intervening + movedString
+                let start = intervening.utf8.count
+                movedBytes = start..<(start + movedString.utf8.count)
             }
+            guard let edit = replaceText(in: targetRange, with: replacement) else { return false }
+            // 置換範囲全体ではなく、従来どおり移動元の選択を削除バッファへ格納。
+            if let delegate, let previousDeleteBuffer {
+                delegate.deleteBuffer = selection.count >= 2 ? movedString : previousDeleteBuffer
+            }
+            selectionRange = insertedSubrange(movedBytes, in: edit) ?? edit.insertedRange
         }
         return true
     }
@@ -1506,13 +1524,13 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             
             let selectedString = selection.count == 0 ? webURLString : textStorage.string(in: selection)
             let tagString = "<a href=\"\(webURLString)\">\(selectedString)</a>"
-            textStorage.replaceString(in: selection, with: tagString)
-            selectionRange = selection.lowerBound..<selection.lowerBound + tagString.count
+            guard let edit = replaceText(in: selection, with: tagString) else { return false }
+            selectionRange = edit.insertedRange
             return true
         }
         
-        textStorage.insertString(webURLString, at: index)
-        selectionRange = index..<index + webURLString.count
+        guard let edit = replaceText(in: index..<index, with: webURLString) else { return false }
+        selectionRange = edit.insertedRange
         
         return true
         
@@ -1537,17 +1555,16 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             let fileName = urls[0].lastPathComponent
             let selectedString = selection.count == 0 ? fileName : textStorage.string(in: selection)
             let tagString = "<a href=\"\(paths[0])\">\(selectedString)</a>"
-            textStorage.replaceString(in: selection, with: tagString)
-            return true
+            return replaceText(in: selection, with: tagString) != nil
         }
         
         // 複数ある場合は改行(lf)区切りとする。
         let joined = paths.joined(separator: "\n")
 
-        textStorage.replaceString(in: index..<index, with: joined)
+        guard let edit = replaceText(in: index..<index, with: joined) else { return false }
 
         // パスは全体選択
-        selectionRange = index..<index + joined.count
+        selectionRange = edit.insertedRange
 
         return true
     }
@@ -1575,11 +1592,9 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             }
         }
 
-        textStorage.replaceString(in: index..<index, with: inserted)
+        guard replaceText(in: index..<index, with: inserted) != nil else { return false }
 
-        // 内容は後端にキャレット
-        let end = index + inserted.count
-        selectionRange = end..<end
+        // 内容は後端にキャレット（編集通知で設定済み）。
 
         // 検出結果をユーザログに出す（KLogがある前提。なければ log() に寄せてください）
         for item in detectedLogs {
@@ -1924,8 +1939,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         let s = rawString.normalizedString
         //log("string:\(Array(s))", from: self)
-        guard textStorage.replaceStringWithResult(in: range, with: s,
-                                                  origin: ObjectIdentifier(self)) != nil else { return }
+        guard replaceText(in: range, with: s) != nil else { return }
 
         _markedTextRange = nil
         _markedText = NSAttributedString()
@@ -1953,8 +1967,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         // 選択範囲がある場合は、その部分を削除しておく。
         if selectionRange.count > 0 {
-            textStorage.deleteCharacters(in: selectionRange)
-            selectionRange = selectionRange.lowerBound..<selectionRange.lowerBound
+            guard replaceText(in: selectionRange, with: "") != nil else { return }
         }
 
         // もし文字列が空の場合は変換が終了したとみなしてunmarkText()を呼び出す。
@@ -2198,6 +2211,9 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             }
 
             _jumpHistory.adjust(for: info)
+            if let buffer = _selectionBuffer {
+                _selectionBuffer = coordinates.adjustedSelection(buffer)
+            }
             
             updateFrameSizeToFitContent()
             resetCaretControllProperties()
@@ -2234,15 +2250,29 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         layoutManager.wrapLineOffsetType = textView.layoutManager.wrapLineOffsetType
     }
     
+    // このビューが行う編集は必ず編集元を指定し、実際の編集座標を受け取る。
+    @discardableResult
+    func replaceText(in range: Range<Int>, with string: String) -> KIndexedString.EditCoordinates? {
+        textStorage.replaceStringWithResult(in: range, with: string,
+                                            origin: ObjectIdentifier(self))?.coordinates
+    }
+
+    // 複合置換のうち、入力されたUTF-8の一部分を選択する。
+    private func insertedSubrange(_ bytes: Range<Int>,
+                                  in edit: KIndexedString.EditCoordinates) -> Range<Int>? {
+        guard bytes.lowerBound >= 0, bytes.upperBound <= edit.insertedByteRange.count else { return nil }
+        let start = edit.insertedByteRange.lowerBound
+        return textStorage.rangeCoveringUTF8Bytes((start + bytes.lowerBound)..<(start + bytes.upperBound))
+    }
+
     // 現在選択されている文字列を扱う。
     var selectedString: String {
         get { textStorage.string(in: selectionRange) }
         set {
             let selection = selectionRange
             let repString = newValue
-            guard let info = textStorage.replaceStringWithResult(in: selection, with: repString,
-                                                                 origin: ObjectIdentifier(self)) else { return }
-            selectionRange = info.coordinates.insertedRange
+            guard let edit = replaceText(in: selection, with: repString) else { return }
+            selectionRange = edit.insertedRange
         }
     }
     
@@ -2546,13 +2576,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             case .command(let cmd):
                 guard let result = cmd.execute(for: textStorage, in: selectionRange) else { log("#02"); return }
                 let string = result.string
-                let stringCount = string.count
                 let targetRange = result.options.target == .selection ? selectionRange : 0..<textStorage.count
-                textStorage.replaceString(in: targetRange, with: string)
+                guard let edit = replaceText(in: targetRange, with: string) else { return }
                 switch result.options.caret {
-                case .left: caretIndex = targetRange.lowerBound
-                case .right: caretIndex = targetRange.lowerBound + stringCount
-                case .select: selectionRange = targetRange.lowerBound..<targetRange.lowerBound + stringCount
+                case .left: caretIndex = edit.startBoundary.before
+                case .right: caretIndex = edit.caretAfterEdit
+                case .select: selectionRange = edit.insertedRange
                 }
             }
         }
@@ -2837,8 +2866,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return false
         }
 
-        textStorage.deleteCharacters(in: deleteRange)
-        selectionRange = deleteRange.lowerBound..<deleteRange.lowerBound
+        guard replaceText(in: deleteRange, with: "") != nil else { return false }
         _verticalCaretX = nil
         scrollCaretToVisible()
 
@@ -3210,8 +3238,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return false
         }
 
-        textStorage.deleteCharacters(in: deleteRange)
-        selectionRange = deleteRange.lowerBound..<deleteRange.lowerBound
+        guard replaceText(in: deleteRange, with: "") != nil else { return false }
         _verticalCaretX = nil
         scrollCaretToVisible()
 
@@ -4008,12 +4035,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             }
         }
         
-        textStorage.replaceString(in: selectionRange, with: String(spaces))
+        replaceText(in: selectionRange, with: String(spaces))
     }
     
 
     // 複数行を選択している場合はshiftRight:を実行する。
-    // 単行の場合は選択範囲を削除した上で、行頭の空白(space|tab混合)内ならtab stop相当までspaceを入力、
+    // 単行の場合は、選択範囲の先頭が行頭の空白(space|tab混合)内ならtab stop相当までspaceを入力、
     // そうでなければ1文字のspaceを入力する。
     // tabをspaceで置換しないオプション指定の場合は単にtabを入力する。
     @IBAction override func insertTab(_ sender: Any?) {
@@ -4025,28 +4052,22 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return
         }
         
-        var selection = selectionRange
-        
-        if !selection.isEmpty {
-            textStorage.deleteCharacters(in: selection)
-            selectionRange = selection.lowerBound..<selection.lowerBound
-            selection = selectionRange
-        }
+        let selection = selectionRange
         
         if !KPreference.shared.bool(.parserIndentUsingSpaces) {
-            textStorage.replaceString(in: selection, with: "\t")
+            replaceText(in: selection, with: "\t")
             return
         }
         
         let tabWidth = layoutManager.tabWidth
         guard let pIndex = parags.paragraphIndex(containing: selection.lowerBound) else { log("0"); return }
         let width = parags[pIndex].tabStopDeltaInIndent(at: selection.lowerBound, tabWidth: tabWidth, direction: .forward)
-        textStorage.replaceString(in: selection, with: String(repeating: " ", count: max(1, width)))
+        replaceText(in: selection, with: String(repeating: " ", count: max(1, width)))
     }
     
     // insertTab()が標準でspaceを入力する仕様のため、代わりに\tを入力するためのアクション。
     @IBAction func insertLiteralTabCharacter(_ sender: Any?) {
-        textStorage.replaceString(in: selectionRange, with: "\t")
+        replaceText(in: selectionRange, with: "\t")
     }
     
     // 複数行を選択している場合はshiftLeft:を実行する。
@@ -4064,7 +4085,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         // 選択があれば消去（caret は自動で末尾へ）
         if !selectionRange.isEmpty {
-            textStorage.replaceString(in: selectionRange, with: "")
+            guard replaceText(in: selectionRange, with: "") != nil else { return }
         }
 
         let caret = selectionRange.lowerBound
@@ -4079,7 +4100,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             if caret > paragraph.range.lowerBound {
                 let prev = caret - 1
                 if textStorage.ascii(at: prev) == FC.space {
-                    textStorage.replaceString(in: prev..<caret, with: "")
+                    replaceText(in: prev..<caret, with: "")
                 }
             }
             return
@@ -4087,7 +4108,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         // ★ まずタブを優先的に食う
         if caret > head.lowerBound, textStorage.ascii(at: caret - 1) == FC.tab {
-            textStorage.replaceString(in: (caret - 1)..<caret, with: "")
+            replaceText(in: (caret - 1)..<caret, with: "")
             return
         }
 
@@ -4098,7 +4119,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         let to = textStorage.skip(in: limit..<caret, allowed: [FC.space],
                                   includeNonASCII: false, direction: .backward)?.lowerBound ?? caret
         if to < caret {
-            textStorage.replaceString(in: to..<caret, with: "")
+            replaceText(in: to..<caret, with: "")
         }
     }
     
@@ -4114,11 +4135,15 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         } else {
             replace = caret - 1..<caret + 1
         }
-        guard let left = textStorage[replace.lowerBound], let right = textStorage[replace.lowerBound + 1] else { log("left or right char is nil.",from:self); return }
-        // if target characters contain LF, no transpose.
-        if left == "\n" || right == "\n" { return }
-        textStorage.swapAdjacentCharacters(at: replace.lowerBound)
-        caretIndex = replace.lowerBound + 1
+        guard replace.lowerBound >= 0, replace.upperBound <= textStorage.count else { return }
+        // LFを含む2文字は交換しない。
+        if textStorage.ascii(at: replace.lowerBound) == FC.lf ||
+            textStorage.ascii(at: replace.lowerBound + 1) == FC.lf { return }
+        guard let left = textStorage.stringIfValid(in: replace.lowerBound..<(replace.lowerBound + 1)),
+              let right = textStorage.stringIfValid(in: (replace.lowerBound + 1)..<replace.upperBound),
+              let edit = replaceText(in: replace, with: right + left) else { return }
+        let middle = right.utf8.count
+        caretIndex = insertedSubrange(middle..<middle, in: edit)?.lowerBound ?? edit.caretAfterEdit
     }
     
     @IBAction func toggleCase(_ sender: Any?) {
@@ -4132,13 +4157,18 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             targetRange = selectionRange
         }
         
-        let originalString = textStorage.string(in: targetRange)
-        let newString = String(originalString.map { $0.toggledAsciiCase ?? $0 })
-        
-        if newString == originalString { return }
-        
-        textStorage.replaceString(in: targetRange, with: newString)
-        selectionRange = targetRange.lowerBound..<targetRange.lowerBound + newString.count
+        let targets = Array(UInt8(0x41)...UInt8(0x5A)) + Array(UInt8(0x61)...UInt8(0x7A))
+        var result = ""
+        var start = targetRange.lowerBound
+        while let hit = textStorage.scan(in: start..<targetRange.upperBound, targets: targets, escape: nil) {
+            result += textStorage.string(in: start..<hit.index)
+            result += String(UnicodeScalar(Int(hit.ascii ^ 0x20))!)
+            start = hit.index + 1
+        }
+        guard start != targetRange.lowerBound else { return }
+        result += textStorage.string(in: start..<targetRange.upperBound)
+        guard let edit = replaceText(in: targetRange, with: result) else { return }
+        selectionRange = edit.insertedRange
     }
     
     @IBAction override func capitalizeWord(_ sender: Any?) {
@@ -4182,7 +4212,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         let newSelection = wholeWord ? lowerBound..<upperRange.upperBound : selectionRange.lowerBound..<upperRange.upperBound
         if newSelection.isEmpty { return }
         
-        let string = textStorage.string[newSelection]
+        let string = textStorage.string(in: newSelection)
         var newString:String
         
         switch type {
@@ -4190,8 +4220,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         case .uppercased: newString = string.uppercased()
         case .capitalized: newString = string.capitalized
         }
-        textStorage.replaceString(in: newSelection, with: newString)
-        selectionRange = newSelection
+        guard let edit = replaceText(in: newSelection, with: newString) else { return }
+        selectionRange = edit.insertedRange
         
     }
     
@@ -4210,9 +4240,13 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard buffer.isInCycle, let selection = _yankSelection else { NSSound.beep(); return }
         _isApplyingYank = true
         defer { _isApplyingYank = false }
-        textStorage.undo()
+        guard textStorage.undo() else { buffer.endCycle(); _yankSelection = nil; return }
         buffer.pop()
-        textStorage.replaceString(in: selection, with: buffer.currentBuffer)
+        guard replaceText(in: selection, with: buffer.currentBuffer) != nil else {
+            buffer.endCycle()
+            _yankSelection = nil
+            return
+        }
     }
     
     @IBAction func yankPopReverse(_ sender: Any?) {
@@ -4226,9 +4260,13 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard buffer.isInCycle, let selection = _yankSelection else { NSSound.beep(); return }
         _isApplyingYank = true
         defer { _isApplyingYank = false }
-        textStorage.undo()
+        guard textStorage.undo() else { buffer.endCycle(); _yankSelection = nil; return }
         buffer.popReverse()
-        textStorage.replaceString(in: selection, with: buffer.currentBuffer)
+        guard replaceText(in: selection, with: buffer.currentBuffer) != nil else {
+            buffer.endCycle()
+            _yankSelection = nil
+            return
+        }
     }
     
     // Yankの動作を終了させるためのメソッド。一時的にここに置く。
@@ -4317,7 +4355,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     @IBAction func cut(_ sender: Any?) {
         copy(sender)
         
-        textStorage.deleteCharacters(in: selectionRange)
+        replaceText(in: selectionRange, with: "")
     }
     
     @IBAction func copy(_ sender: Any?) {
@@ -4342,8 +4380,11 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         _yankSelection = selectionRange
         buffer.beginCycle()
         let string = buffer.currentBuffer
-        textStorage.replaceString(in: selectionRange, with: string)
-        
+        guard replaceText(in: selectionRange, with: string) != nil else {
+            buffer.endCycle()
+            _yankSelection = nil
+            return
+        }
     }
     
     @IBAction override func selectAll(_ sender: Any?) {
@@ -4363,9 +4404,13 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         buffer.beginCycle()
         let pasteString = buffer.currentBuffer
         let removedString = textStorage.string(in: selectionRange)
-        textStorage.replaceString(in: selectionRange, with: pasteString)
-        
-        if removedString.count == 0 { return }
+        guard replaceText(in: selectionRange, with: pasteString) != nil else {
+            buffer.endCycle()
+            _yankSelection = nil
+            return
+        }
+
+        if removedString.isEmpty { return }
         
         buffer.append()
         
@@ -4426,7 +4471,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     
     @IBAction func insertDeleteBuffer(_ sender: Any?) {
         if let deleteBuffer = (NSApp.delegate as? AppDelegate)?.deleteBuffer {
-            textStorage.replaceString(in: selectionRange, with: deleteBuffer)
+            replaceText(in: selectionRange, with: deleteBuffer)
         } else {
             log("no delete buffer.", from:self)
         }
@@ -4443,6 +4488,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             let selection = selectionRange
             let lower = max(selection.lowerBound, buffer.lowerBound)
             let upper = min(selection.upperBound, buffer.upperBound)
+            guard lower <= upper else { return }
             selectionRange = lower..<upper
         } else {
             log("no selection buffer.", from:self)

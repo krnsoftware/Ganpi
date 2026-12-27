@@ -141,6 +141,16 @@ struct KIndexedStorageTests {
         let expectedInserted = replacement.isEmpty
             ? ceil(newEndByte)..<ceil(newEndByte) : floor(startByte)..<ceil(newEndByte)
         check(coordinates.insertedRange == expectedInserted, "Inserted range")
+        check(coordinates.insertedByteRange == startByte..<newEndByte, "Inserted UTF-8 bytes")
+        // UTF-8の途中から始まる/終わる部分範囲や、空の範囲の変換も検証。
+        for i in 0...target.utf8.count {
+            let empty = try new.rangeCoveringUTF8Bytes(i..<i)
+            check(empty == ceil(i)..<ceil(i), "Empty byte range")
+            if i < target.utf8.count {
+                let covering = try new.rangeCoveringUTF8Bytes(i..<(i + 1))
+                check(covering == floor(i)..<ceil(i + 1), "Single byte range")
+            }
+        }
 
         for i in 0...old.count {
             let before: Int
@@ -220,6 +230,31 @@ struct KIndexedStorageTests {
         let notificationCount = observer.infos.count
         check(!storage.replaceString(in: -1..<0, with: "X"), "Reject invalid edit")
         check(observer.infos.count == notificationCount && sameBytes(storage.string, expected), "Failed edit is inert")
+    }
+
+    // 複合編集（移動・交換）で入力したUTF-8の一部だけを選択する。
+    // UIをリンクせず、実KTextStorageの編集・座標変換・Undo/Redoを照合する。
+    static func testCompositeEdit(_ storage: KTextStorage, observer: Observer,
+                                  source: String, range: Range<Int>, replacement: String,
+                                  bytes: Range<Int>, target: String,
+                                  expectedSelection: Range<Int>) throws {
+        reset(storage, to: source, observer: observer)
+        guard let info = storage.replaceStringWithResult(in: range, with: replacement,
+                                                          origin: ObjectIdentifier(observer)) else {
+            preconditionFailure("Composite edit")
+        }
+        try verify(storage, source: target)
+        let start = info.coordinates.insertedByteRange.lowerBound
+        let absolute = (start + bytes.lowerBound)..<(start + bytes.upperBound)
+        check(storage.rangeCoveringUTF8Bytes(absolute) == expectedSelection, "Composite selection")
+        check(storage.rangeCoveringUTF8Bytes(-1..<0) == nil, "Reject negative byte offset")
+        let end = target.utf8.count
+        check(storage.rangeCoveringUTF8Bytes(end..<(end + 1)) == nil, "Reject excess byte offset")
+        check(observer.infos.count == 1, "Composite edit notification")
+        check(storage.undo(), "Undo composite edit")
+        try verify(storage, source: source)
+        check(storage.redo(), "Redo composite edit")
+        try verify(storage, source: target)
     }
 
     static func main() throws {
@@ -320,6 +355,25 @@ struct KIndexedStorageTests {
                      range: 0..<0, replacement: "🇧")
         try testEdit(storage, observer: observer, source: "字", range: 0..<0, replacement: "\u{600}")
 
+        // 同一ビュー内のドラッグ移動：右移動、左移動、結合文字の移動。
+        try testCompositeEdit(storage, observer: observer, source: "abcde", range: 1..<5,
+                              replacement: "debc", bytes: 2..<4, target: "adebc",
+                              expectedSelection: 3..<5)
+        try testCompositeEdit(storage, observer: observer, source: "abcde", range: 1..<5,
+                              replacement: "debc", bytes: 0..<2, target: "adebc",
+                              expectedSelection: 1..<3)
+        try testCompositeEdit(storage, observer: observer, source: "\u{301}aX", range: 0..<2,
+                              replacement: "a\u{301}", bytes: 1..<3, target: "a\u{301}X",
+                              expectedSelection: 0..<1)
+        // 結合文字と隣接文字の交換：中間のバイト位置が一つの書記素に含まれる。
+        try testCompositeEdit(storage, observer: observer, source: "\u{301}a", range: 0..<2,
+                              replacement: "a\u{301}", bytes: 1..<1, target: "a\u{301}",
+                              expectedSelection: 1..<1)
+        // ZWJで結合された絵文字の内部へ移動後の部分範囲が入る。
+        try testCompositeEdit(storage, observer: observer, source: "👩💻\n\u{200D}", range: 1..<4,
+                              replacement: "\u{200D}💻\n", bytes: 0..<3,
+                              target: "👩\u{200D}💻\n", expectedSelection: 0..<1)
+
         // ランダムな編集位置を使って、毎回全文再分割した結果との一致とUndo/Redoを検証。
         var rng: UInt64 = 0x4B01
         func random(_ limit: Int) -> Int {
@@ -337,6 +391,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 5a indexed edit coordinate and storage tests passed. (\(checks) checks)")
+        print("All Stage 5b-1 indexed edit action and storage tests passed. (\(checks) checks)")
     }
 }

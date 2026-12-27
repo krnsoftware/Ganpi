@@ -133,8 +133,7 @@ final class KCompletionController {
         guard let tail = currentWordTail else { log("tail is nil.", from: self); return }
 
         let caretIndex = textView.caretIndex
-        let storage = textView.textStorage
-        storage.replaceString(in: caretIndex..<caretIndex, with: tail.string)
+        guard textView.replaceText(in: caretIndex..<caretIndex, with: tail.string) != nil else { return }
         reset()
     }
 
