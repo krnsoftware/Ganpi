@@ -170,7 +170,7 @@ final class KSyntaxParserYamaha: KSyntaxParser {
 
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
         if lineRange.isEmpty { return [] }
 
         @inline(__always)
@@ -279,14 +279,14 @@ final class KSyntaxParserYamaha: KSyntaxParser {
         let bytes = skeleton.bytes
         if bytes.isEmpty { return [] }
 
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(64)
 
         for line in 0..<lineCount {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
             let i0 = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
@@ -349,9 +349,9 @@ final class KSyntaxParserYamaha: KSyntaxParser {
 
         let n = bytes.count
         let clamped = max(0, min(index, n))
-        let caretLine = skeleton.lineIndex(at: clamped)
+        let caretLine = storage.lineIndex(at: clamped)
 
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return (nil, nil) }
 
         // 通常の設定でも十分だが、巨大ファイルの最悪ケースを避ける
@@ -361,7 +361,7 @@ final class KSyntaxParserYamaha: KSyntaxParser {
         var line = min(caretLine, lineCount - 1)
 
         while line >= 0 && scanned < maxBackLines {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { line -= 1; scanned += 1; continue }
 
             let i0 = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)

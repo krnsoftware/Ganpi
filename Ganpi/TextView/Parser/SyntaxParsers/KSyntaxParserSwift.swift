@@ -38,12 +38,11 @@ final class KSyntaxParserSwift: KSyntaxParser {
     override func noteEdit(oldRange: Range<Int>, newCount: Int) {
         super.noteEdit(oldRange: oldRange, newCount: newCount)
 
-        let skeleton = storage.skeletonString
-        let newLineCount = skeletonLineCount()
+        let newLineCount = storage.hardLineCount
         let oldLineCount = _knownLineCount ?? newLineCount
         _knownLineCount = newLineCount
 
-        let editedLine = skeleton.lineIndex(at: min(oldRange.lowerBound, skeleton.count))
+        let editedLine = storage.lineIndex(at: min(oldRange.lowerBound, storage.count))
         let editedBlock = editedLine / _structureBlockSize
         if editedBlock < _structureBlocks.count {
             _structureBlocks.removeSubrange(editedBlock..<_structureBlocks.count)
@@ -52,10 +51,10 @@ final class KSyntaxParserSwift: KSyntaxParser {
         guard !_lineStates.isEmpty else { return }
 
         // 置換後の行範囲と行数差分から、置換前の行範囲を求める。
-        let start = min(oldRange.lowerBound, skeleton.count)
-        let end = min(start + newCount, skeleton.count)
-        let firstLine = skeleton.lineIndex(at: start)
-        let newLastLine = skeleton.lineIndex(at: end)
+        let start = min(oldRange.lowerBound, storage.count)
+        let end = min(start + newCount, storage.count)
+        let firstLine = storage.lineIndex(at: start)
+        let newLastLine = storage.lineIndex(at: end)
         let delta = newLineCount - oldLineCount
         let oldLastLine = newLastLine - delta
 
@@ -102,7 +101,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
     override func ensureUpToDate(for range: Range<Int>) {
         let skeleton = storage.skeletonString
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         // 基底クラスの編集通知は補完にも使われる。Swift の行キャッシュは独立して管理する。
         _ = consumeRescanPlan(for: range)
 
@@ -114,7 +113,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
         let requestedIndex = min(range.isEmpty ? range.lowerBound : range.upperBound - 1,
                                  skeleton.count)
-        let requestedLine = skeleton.lineIndex(at: requestedIndex)
+        let requestedLine = storage.lineIndex(at: requestedIndex)
         let bytes = skeleton.bytes
 
         if let dirty = _dirtyRange {
@@ -124,7 +123,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
             for line in dirty.lowerBound..<_lineStates.count {
                 let oldState = _lineStates[line]
                 state = parseLine(bytes: bytes,
-                                  lineRange: skeleton.lineRange(at: line),
+                                  lineRange: storage.lineRange(atLineIndex: line),
                                   startState: state,
                                   isFirstLine: line == 0,
                                   emit: nil)
@@ -141,7 +140,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
             var state: KEndState = _lineStates.last.flatMap { $0 } ?? []
             for line in _lineStates.count...requestedLine {
                 state = parseLine(bytes: bytes,
-                                  lineRange: skeleton.lineRange(at: line),
+                                  lineRange: storage.lineRange(atLineIndex: line),
                                   startState: state,
                                   isFirstLine: line == 0,
                                   emit: nil)
@@ -157,8 +156,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
         ensureUpToDate(for: range)
 
         let skeleton = storage.skeletonString
-        let line = skeleton.lineIndex(at: range.lowerBound)
-        let lineRange = skeleton.lineRange(at: line)
+        let line = storage.lineIndex(at: range.lowerBound)
+        let lineRange = storage.lineRange(atLineIndex: line)
         let state: KEndState = line == 0 ? [] : (_lineStates[line - 1] ?? [])
         var spans: [KAttributedSpan] = []
 
@@ -353,7 +352,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
         guard count > 0 else { return [] }
         if let range, range.isEmpty { return [] }
         // 名前が複数行にまたがる場合も拾えるよう全文の構造を確定する。
-        ensureStructure(through: skeletonLineCount() - 1)
+        ensureStructure(through: storage.hardLineCount - 1)
         return _structureBlocks.flatMap { block in
             guard let range else { return block.items }
             return block.items.filter { $0.nameRange.overlaps(range) }
@@ -361,9 +360,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        guard index >= 0, index <= skeleton.count, skeleton.count > 0 else { return (nil, nil) }
-        let line = skeleton.lineIndex(at: index)
+        guard index >= 0, index <= storage.count, storage.count > 0 else { return (nil, nil) }
+        let line = storage.lineIndex(at: index)
         ensureStructure(through: line)
         let block = _structureBlocks[line / _structureBlockSize]
         // 直前のコンテキスト変更を二分探索する。
@@ -386,7 +384,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
         guard targetBlock >= _structureBlocks.count else { return }
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         var state = _structureBlocks.last?.endState ?? KStructureState()
 
         while _structureBlocks.count <= targetBlock {
@@ -396,7 +394,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
             var items: [KOutlineItem] = []
             var changes: [KContextChange] = []
             for lineIndex in firstLine..<lastLine {
-                scanStructureLine(bytes: bytes, lineRange: skeleton.lineRange(at: lineIndex),
+                scanStructureLine(bytes: bytes, lineRange: storage.lineRange(atLineIndex: lineIndex),
                                   isFirstLine: lineIndex == 0, state: &state,
                                   items: &items, changes: &changes)
             }

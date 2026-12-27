@@ -92,11 +92,10 @@ final class KSyntaxParserJson: KSyntaxParser {
         ensureUpToDate(for: range)
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
-        let lineIndex = skeleton.lineIndex(at: range.lowerBound)
+        let lineIndex = storage.lineIndex(at: range.lowerBound)
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
 
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let paintRange = range.clamped(to: lineRange)
         if paintRange.isEmpty { return [] }
 
@@ -379,11 +378,10 @@ final class KSyntaxParserJson: KSyntaxParser {
     // MARK: - Line scan
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .neutral
 
         for line in startLine..<_lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let oldEnd = _lines[line].endState
             let newEnd = scanOneLine(lineRange: lineRange, startState: state)
@@ -893,7 +891,7 @@ final class KSyntaxParserJson: KSyntaxParser {
         if n == 0 { return false }
         if index < 0 || index >= n { return false }
 
-        let line = skeleton.lineIndex(at: index)
+        let line = storage.lineIndex(at: index)
         if line < 0 { return false }
 
         // endState を使う
@@ -906,7 +904,7 @@ final class KSyntaxParserJson: KSyntaxParser {
             return .neutral
         }()
 
-        let lr = skeleton.lineRange(at: line)
+        let lr = storage.lineRange(atLineIndex: line)
         if lr.isEmpty { return startState == .inString }
 
         var inString = (startState == .inString)

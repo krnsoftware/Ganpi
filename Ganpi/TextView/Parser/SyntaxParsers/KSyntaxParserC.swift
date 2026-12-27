@@ -27,25 +27,23 @@ final class KSyntaxParserC: KSyntaxParser {
         super.noteEdit(oldRange: oldRange, newCount: newCount)
 
         // 編集行以降の状態のみ破棄し、必要に応じて再解析する。
-        let skeleton = storage.skeletonString
-        let line = skeleton.lineIndex(at: min(oldRange.lowerBound, skeleton.count))
+        let line = storage.lineIndex(at: min(oldRange.lowerBound, storage.count))
         if line < _lineStates.count {
             _lineStates.removeSubrange(line..<_lineStates.count)
         }
     }
 
     override func ensureUpToDate(for range: Range<Int>) {
-        let skeleton = storage.skeletonString
         _ = consumeRescanPlan(for: range)
 
         let index = min(range.isEmpty ? range.lowerBound : range.upperBound - 1,
-                        skeleton.count)
-        let lastLine = skeleton.lineIndex(at: index)
+                        storage.count)
+        let lastLine = storage.lineIndex(at: index)
         guard lastLine >= _lineStates.count else { return }
 
         var state = _lineStates.last ?? .neutral
         for line in _lineStates.count...lastLine {
-            state = parseLine(skeleton.lineRange(at: line), startState: state, emit: nil)
+            state = parseLine(storage.lineRange(atLineIndex: line), startState: state, emit: nil)
             _lineStates.append(state)
         }
     }
@@ -54,13 +52,12 @@ final class KSyntaxParserC: KSyntaxParser {
         guard !range.isEmpty else { return [] }
         ensureUpToDate(for: range)
 
-        let skeleton = storage.skeletonString
-        let line = skeleton.lineIndex(at: range.lowerBound)
+        let line = storage.lineIndex(at: range.lowerBound)
         let state: KEndState = line == 0 ? .neutral : _lineStates[line - 1]
         var spans: [KAttributedSpan] = []
 
         // ワードラップした行でも、物理行の先頭から解析する。
-        _ = parseLine(skeleton.lineRange(at: line), startState: state) { tokenRange, role in
+        _ = parseLine(storage.lineRange(atLineIndex: line), startState: state) { tokenRange, role in
             let lower = max(range.lowerBound, tokenRange.lowerBound)
             let upper = min(range.upperBound, tokenRange.upperBound)
             if lower < upper {

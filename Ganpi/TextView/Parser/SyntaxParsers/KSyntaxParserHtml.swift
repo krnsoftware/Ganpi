@@ -83,11 +83,10 @@ final class KSyntaxParserHtml: KSyntaxParser {
     override func attributes(in range: Range<Int>, tabWidth: Int) -> [KAttributedSpan] {
         guard range.count > 0 else { return [] }
 
-        let skeleton = storage.skeletonString
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
         guard !lineRange.isEmpty else { return [] }
 
-        let lineIndex = skeleton.lineIndex(at: lineRange.lowerBound)
+        let lineIndex = storage.lineIndex(at: lineRange.lowerBound)
         let startState: KEndState = (lineIndex > 0 && lineIndex - 1 < _lines.count) ? _lines[lineIndex - 1].endState : .neutral
 
         var spans: [KAttributedSpan] = []
@@ -98,15 +97,14 @@ final class KSyntaxParserHtml: KSyntaxParser {
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        if skeleton.count == 0 { return (nil, nil) }
-        if index < 0 || index > skeleton.count { return (nil, nil) }
+        if storage.count == 0 { return (nil, nil) }
+        if index < 0 || index > storage.count { return (nil, nil) }
 
         // index が末尾の場合は直前を参照（lineIndex計算のため）
-        let safeIndex = min(max(0, index), max(0, skeleton.count - 1))
+        let safeIndex = min(max(0, index), max(0, storage.count - 1))
         ensureUpToDate(for: safeIndex..<(safeIndex + 1))
 
-        let lineIndex = skeleton.lineIndex(at: safeIndex)
+        let lineIndex = storage.lineIndex(at: safeIndex)
 
         var outerRange: Range<Int>? = nil
         var innerRange: Range<Int>? = nil
@@ -115,7 +113,7 @@ final class KSyntaxParserHtml: KSyntaxParser {
         // h1 が見つかった時点で確定（それより前の h2 は別章なので採用しない）。
         var line = min(lineIndex, max(0, _lines.count - 1))
         while line >= 0 {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             // 1行目（caret行）だけは caret より後を見ない
             let limit = (line == lineIndex) ? safeIndex : lineRange.upperBound
@@ -167,8 +165,8 @@ final class KSyntaxParserHtml: KSyntaxParser {
         ensureUpToDate(for: target)
         if _lines.isEmpty { return [] }
 
-        let startLine = skeleton.lineIndex(at: target.lowerBound)
-        let endLine = skeleton.lineIndex(at: min(max(target.lowerBound, target.upperBound - 1), skeleton.count - 1))
+        let startLine = storage.lineIndex(at: target.lowerBound)
+        let endLine = storage.lineIndex(at: min(max(target.lowerBound, target.upperBound - 1), skeleton.count - 1))
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(64)
@@ -182,7 +180,7 @@ final class KSyntaxParserHtml: KSyntaxParser {
             let startState: KEndState = (line > 0 && line - 1 < _lines.count) ? _lines[line - 1].endState : .neutral
             if isSkippableForHeadingSearch(startState) { continue }
 
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
             if lineRange.isEmpty { continue }
 
             var i = max(lineRange.lowerBound, target.lowerBound)
@@ -327,14 +325,13 @@ final class KSyntaxParserHtml: KSyntaxParser {
     // MARK: - Scanning
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         if _lines.isEmpty { return }
 
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .neutral
 
         var line = startLine
         while line < _lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let old = _lines[line].endState
             var dummySpans: [KAttributedSpan] = []

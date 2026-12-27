@@ -84,11 +84,10 @@ final class KSyntaxParserCss: KSyntaxParser {
         ensureUpToDate(for: range)
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
-        let lineIndex = skeleton.lineIndex(at: range.lowerBound)
+        let lineIndex = storage.lineIndex(at: range.lowerBound)
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
 
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let paintRange = range.clamped(to: lineRange)
         if paintRange.isEmpty { return [] }
 
@@ -159,7 +158,7 @@ final class KSyntaxParserCss: KSyntaxParser {
         ensureUpToDate(for: 0..<n)
         if _lines.isEmpty { return [] }
 
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
 
         var items: [KOutlineItem] = []
@@ -330,7 +329,7 @@ final class KSyntaxParserCss: KSyntaxParser {
 
         var line = 0
         while line < lineCount {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
             let startState: KEndState = (line > 0 && (line - 1) < _lines.count) ? _lines[line - 1].endState : .neutral(braceDepth: 0)
             let enteringDepth = startState.braceDepth
 
@@ -343,7 +342,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                     var headerLines: [Int] = []
                     var prev = line - 1
                     while prev >= 0 {
-                        let prevRange = skeleton.lineRange(at: prev)
+                        let prevRange = storage.lineRange(atLineIndex: prev)
                         if let tr = trimmedRange(prevRange) {
                             // 空行でなければ対象。ただし "}" 単独行は無視。
                             if tr.count == 1, bytes[tr.lowerBound] == FC.rightBrace {
@@ -363,7 +362,7 @@ final class KSyntaxParserCss: KSyntaxParser {
 
                     if !headerLines.isEmpty {
                         for h in headerLines.reversed() {
-                            let hr = skeleton.lineRange(at: h)
+                            let hr = storage.lineRange(atLineIndex: h)
                             if let r = headerNameRangeFromWholeLine(hr) {
                                 let k: KOutlineItem.Kind = isAtRule(r) ? .module : .class
                                 items.append(KOutlineItem(kind: k, nameRange: r, level: enteringDepth, isSingleton: false))
@@ -383,7 +382,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                         var headerLines: [Int] = []
                         var prev = line - 1
                         while prev >= 0 {
-                            let prevRange = skeleton.lineRange(at: prev)
+                            let prevRange = storage.lineRange(atLineIndex: prev)
                             if let tr = trimmedRange(prevRange) {
                                 // 空行でなければ採用（ただし閉じ brace のみ行は無視）
                                 if tr.count == 1, bytes[tr.lowerBound] == FC.rightBrace {
@@ -404,7 +403,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                         if !headerLines.isEmpty {
                             // 上から順に追加（文書順）
                             for h in headerLines.reversed() {
-                                let hr = skeleton.lineRange(at: h)
+                                let hr = storage.lineRange(atLineIndex: h)
                                 if let nameRange = headerNameRangeFromWholeLine(hr) {
                                     let kind: KOutlineItem.Kind = isAtRule(nameRange) ? .module : .class
                                     items.append(KOutlineItem(kind: kind, nameRange: nameRange, level: enteringDepth, isSingleton: false))
@@ -433,7 +432,7 @@ final class KSyntaxParserCss: KSyntaxParser {
         ensureUpToDate(for: safeIndex..<(safeIndex + 1))
         if _lines.isEmpty { return (nil, nil) }
 
-        let lineIndex = skeleton.lineIndex(at: safeIndex)
+        let lineIndex = storage.lineIndex(at: safeIndex)
         if lineIndex < 0 { return (nil, nil) }
 
         func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
@@ -604,7 +603,7 @@ final class KSyntaxParserCss: KSyntaxParser {
         let baseDepth: Int = (lineIndex > 0 && (lineIndex - 1) < _lines.count) ? _lines[lineIndex - 1].endState.braceDepth : 0
 
         // 行内で caret まで走査し、braceDepth を補正（文字列/コメント内の brace は無視）
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let startState: KEndState = (lineIndex > 0 && (lineIndex - 1) < _lines.count) ? _lines[lineIndex - 1].endState : .neutral(braceDepth: 0)
         let limit = min(max(lineRange.lowerBound, safeIndex), lineRange.upperBound)
 
@@ -693,7 +692,7 @@ final class KSyntaxParserCss: KSyntaxParser {
         var foundInnerLine: Int? = nil
         var searchLine = lineIndex
         while searchLine >= 0 {
-            let lr = skeleton.lineRange(at: searchLine)
+            let lr = storage.lineRange(atLineIndex: searchLine)
             let ss: KEndState = (searchLine > 0 && (searchLine - 1) < _lines.count) ? _lines[searchLine - 1].endState : .neutral(braceDepth: 0)
             let enteringDepth = ss.braceDepth
 
@@ -707,7 +706,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                        bytes[t.lowerBound] == FC.leftBrace {
                         let prevLine = searchLine - 1
                         if prevLine >= 0 {
-                            let pr = skeleton.lineRange(at: prevLine)
+                            let pr = storage.lineRange(atLineIndex: prevLine)
                             nameRange = headerNameRangeFromWholeLine(pr)
                         }
                     }
@@ -726,7 +725,7 @@ final class KSyntaxParserCss: KSyntaxParser {
         // outer（@rule）を探す：inner が見つかった行（または caret 行）から上へ、最初の @ ヘッダ
         var searchOuterLine = foundInnerLine ?? lineIndex
         while searchOuterLine >= 0 {
-            let lr = skeleton.lineRange(at: searchOuterLine)
+            let lr = storage.lineRange(atLineIndex: searchOuterLine)
             let ss: KEndState = (searchOuterLine > 0 && (searchOuterLine - 1) < _lines.count) ? _lines[searchOuterLine - 1].endState : .neutral(braceDepth: 0)
             let enteringDepth = ss.braceDepth
 
@@ -742,7 +741,7 @@ final class KSyntaxParserCss: KSyntaxParser {
                            bytes[t.lowerBound] == FC.leftBrace {
                             let prevLine = searchOuterLine - 1
                             if prevLine >= 0 {
-                                let pr = skeleton.lineRange(at: prevLine)
+                                let pr = storage.lineRange(atLineIndex: prevLine)
                                 nameRange = headerNameRangeFromWholeLine(pr)
                             }
                         }
@@ -766,8 +765,7 @@ final class KSyntaxParserCss: KSyntaxParser {
     // MARK: - Private
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return }
         if _lines.isEmpty { return }
 
@@ -783,7 +781,7 @@ final class KSyntaxParserCss: KSyntaxParser {
         while line < lineCount && line < _lines.count {
             let old = _lines[line].endState
 
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
             let new = parseLine(lineRange: lineRange,
                                 startState: state,
                                 keywords: nil,

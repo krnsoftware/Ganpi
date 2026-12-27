@@ -150,7 +150,7 @@ final class KSyntaxParserCisco: KSyntaxParser {
 
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
         if lineRange.isEmpty { return [] }
 
         @inline(__always)
@@ -167,11 +167,11 @@ final class KSyntaxParserCisco: KSyntaxParser {
         var spans: [KAttributedSpan] = []
         spans.reserveCapacity(32)
 
-        let startLine = skeleton.lineIndex(at: lineRange.lowerBound)
-        let endLine = skeleton.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
+        let startLine = storage.lineIndex(at: lineRange.lowerBound)
+        let endLine = storage.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
 
         for line in startLine...endLine {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
             // banner 内部は string として扱う
@@ -292,8 +292,8 @@ final class KSyntaxParserCisco: KSyntaxParser {
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
-        let lineIndex = skeleton.lineIndex(at: clamped)
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineIndex = storage.lineIndex(at: clamped)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
 
         func trimmedLineString(_ r: Range<Int>) -> String {
             let s = storage.string(in: r)
@@ -314,7 +314,7 @@ final class KSyntaxParserCisco: KSyntaxParser {
         var outer: String? = nil
         var l = lineIndex
         while l >= 0 {
-            let r = skeleton.lineRange(at: l)
+            let r = storage.lineRange(atLineIndex: l)
             if r.isEmpty { l -= 1; continue }
 
             let head = skeleton.skipSpaces(from: r.lowerBound, to: r.upperBound)
@@ -352,7 +352,7 @@ final class KSyntaxParserCisco: KSyntaxParser {
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
 
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
 
         let startLine: Int
@@ -360,8 +360,8 @@ final class KSyntaxParserCisco: KSyntaxParser {
         if let r = range {
             let a = max(0, min(r.lowerBound, bytes.count))
             let b = max(0, min(max(r.upperBound - 1, r.lowerBound), bytes.count))
-            startLine = skeleton.lineIndex(at: a)
-            endLine = skeleton.lineIndex(at: b)
+            startLine = storage.lineIndex(at: a)
+            endLine = storage.lineIndex(at: b)
         } else {
             startLine = 0
             endLine = lineCount - 1
@@ -371,7 +371,7 @@ final class KSyntaxParserCisco: KSyntaxParser {
         items.reserveCapacity(64)
 
         for line in startLine...endLine {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
             let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
@@ -591,8 +591,8 @@ final class KSyntaxParserCisco: KSyntaxParser {
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
 
-        let startLine = skeleton.lineIndex(at: lineRange.lowerBound)
-        let endLine = skeleton.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
+        let startLine = storage.lineIndex(at: lineRange.lowerBound)
+        let endLine = storage.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
 
         let lookbackStartLine = max(0, startLine - _bannerLookbackMaxLines)
 
@@ -604,7 +604,7 @@ final class KSyntaxParserCisco: KSyntaxParser {
         var bannerStart: Int = 0
 
         for line in lookbackStartLine...endLine {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
             let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)

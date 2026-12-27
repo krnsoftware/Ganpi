@@ -105,7 +105,7 @@ final class KJumpHistory {
     
     private func lineIndex(at index: Int) -> Int {
         let clampedIndex = max(0, min(index, _textStorageRef.count))
-        return _textStorageRef.skeletonString.lineIndex(at: clampedIndex)
+        return _textStorageRef.lineIndex(at: clampedIndex)
     }
     
     private func elementsNewestFirst(in buffer: KRingBuffer<Int>) -> [Int] {

@@ -92,6 +92,7 @@ protocol KTextStorageReadable: KTextStorageCommon {
     var skeletonString: KSkeletonString { get }
     var paragraphs: KTextParagraphs { get }
     var hardLineCount: Int { get } // if _character is empty, return 1. if end of chars is '\n', add 1.
+    var newlineIndices: [Int] { get }
     var invisibleCharacters: KInvisibleCharacters? { get }
     var spaceAdvance: CGFloat { get }
     var lineNumberCharacterMaxWidth: CGFloat { get }
@@ -103,6 +104,9 @@ protocol KTextStorageReadable: KTextStorageCommon {
     func wordRange(at index: Int) -> Range<Int>?
     func wordRange(forCaretAt index: Int) -> Range<Int>?
     func attributedString(for range: Range<Int>, tabWidth: Int?, withoutColors: Bool) -> NSAttributedString?
+    func lineIndex(at characterIndex: Int) -> Int
+    func lineRange(atLineIndex lineIndex: Int) -> Range<Int>
+    func lineRange(contains range: Range<Int>) -> Range<Int>
     func lineRange(at index: Int) -> Range<Int>?
     func lineRange(in range: Range<Int>) -> Range<Int>?
     func lineRangeWithEOL(in range: Range<Int>) -> Range<Int>?
@@ -190,6 +194,7 @@ final class KTextStorage: KTextStorageProtocol {
     // caches.
     private var _spaceAdvanceCache: CGFloat?
     private var _hardLineCount: Int?
+    private var _newlineCache: [Int]?
     private var _invisibleCharacters: KInvisibleCharacters?
     private var _lineNumberCharacterMaxWidth: CGFloat?
     private var _paragraphs: KTextParagraphs?
@@ -317,10 +322,18 @@ final class KTextStorage: KTextStorageProtocol {
     }
     
     
+    // 改行位置のインデックス。必要時に生成し、文字列の編集時に破棄する。
+    var newlineIndices: [Int] {
+        if let cache = _newlineCache { return cache }
+        let result = _skeletonString.indices(of: FC.lf)
+        _newlineCache = result
+        return result
+    }
+
     // 論理行の数を返す。
     var hardLineCount: Int {
         if let cached = _hardLineCount { return cached }
-        let count = skeletonString.newlineIndices.count + 1
+        let count = newlineIndices.count + 1
         _hardLineCount = count
         return count
     }
@@ -397,6 +410,7 @@ final class KTextStorage: KTextStorageProtocol {
         // replacement.
         _characters.replaceSubrange(range, with: newCharacters)
         _skeletonString.replaceCharacters(range, with: newCharacters)
+        _newlineCache = nil
         
         // 構文カラーリングのパーサーに通す。
         _parser.noteEdit(oldRange: range, newCount: newCharacters.count)
@@ -478,7 +492,34 @@ final class KTextStorage: KTextStorageProtocol {
     
     // MARK: - Utilities
     
-    // index文字目のある場所を含む行のRangeを返す。改行は含まない。
+    // 指定された文字インデックスを含む物理行の行番号を返す。0開始。
+    func lineIndex(at characterIndex: Int) -> Int {
+        let newlines = newlineIndices
+        var lo = 0, hi = newlines.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if newlines[mid] < characterIndex { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    // 指定された物理行番号（0開始）の範囲を返す。末尾の改行は含まない。
+    func lineRange(atLineIndex lineIndex: Int) -> Range<Int> {
+        let newlines = newlineIndices
+        let start = lineIndex == 0 ? 0 : newlines[lineIndex - 1] + 1
+        let end = lineIndex < newlines.count ? newlines[lineIndex] : count
+        return start..<end
+    }
+
+    // 指定範囲を含む物理行の行頭から行末までを返す。末尾の改行は含まない。
+    func lineRange(contains range: Range<Int>) -> Range<Int> {
+        let startIndex = range.lowerBound
+        let endIndex = range.isEmpty ? startIndex : range.upperBound - 1
+        let firstLine = lineIndex(at: startIndex)
+        let lastLine = lineIndex(at: endIndex)
+        return lineRange(atLineIndex: firstLine).lowerBound..<lineRange(atLineIndex: lastLine).upperBound
+    }
+
     // index文字目のある場所を含む行のRangeを返す。改行は含まない。
     func lineRange(at index: Int) -> Range<Int>? {
         guard index >= 0 && index <= count else {
@@ -486,8 +527,8 @@ final class KTextStorage: KTextStorageProtocol {
             return nil
         }
         
-        let lineIndex = skeletonString.lineIndex(at: index)
-        return skeletonString.lineRange(at: lineIndex)
+        let lineIndex = self.lineIndex(at: index)
+        return lineRange(atLineIndex: lineIndex)
     }
     
     // rangeを内包する最初の行の行頭から最後の行の行末までの範囲を返す。最後の改行は含まない。
@@ -498,17 +539,17 @@ final class KTextStorage: KTextStorageProtocol {
         }
         
         if range.isEmpty {
-            let lineIndex = skeletonString.lineIndex(at: range.lowerBound)
-            return skeletonString.lineRange(at: lineIndex)
+            let lineIndex = self.lineIndex(at: range.lowerBound)
+            return lineRange(atLineIndex: lineIndex)
         }
         
-        return skeletonString.lineRange(contains: range)
+        return lineRange(contains: range)
     }
     
     // rangeを内包する最初の行の行頭から最後の行の行末までの範囲を返す。最後の改行を含む。
     func lineRangeWithEOL(in range: Range<Int>) -> Range<Int>? {
         guard let lineRange = lineRange(in: range) else { return nil }
-        if lineRange.upperBound < count, skeletonString[lineRange.upperBound] == FC.lf {
+        if lineRange.upperBound < count {
             return lineRange.lowerBound..<(lineRange.upperBound + 1)
         }
         return lineRange
@@ -693,10 +734,10 @@ final class KTextStorage: KTextStorageProtocol {
     
     // 指定したindexが論理行の何行目で、行頭から何文字目かを返す。いずれも1スタート。
     func lineAndColumnNumber(at index: Int) -> (line: Int, column: Int) {
-        guard index >= 0 && index <= _skeletonString.count else { return (0, 0) }
+        guard index >= 0 && index <= count else { return (0, 0) }
         
-        let lineIndex = _skeletonString.lineIndex(at: index)
-        let lineRange = _skeletonString.lineRange(at: lineIndex)
+        let lineIndex = self.lineIndex(at: index)
+        let lineRange = self.lineRange(atLineIndex: lineIndex)
         
         return (lineIndex + 1, index - lineRange.lowerBound + 1)
     }

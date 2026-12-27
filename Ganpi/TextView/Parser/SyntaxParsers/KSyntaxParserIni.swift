@@ -22,7 +22,7 @@ final class KSyntaxParserIni: KSyntaxParser {
 
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
 
         var spans: [KAttributedSpan] = []
 
@@ -115,7 +115,7 @@ final class KSyntaxParserIni: KSyntaxParser {
         let bytes = skeleton.bytes
         if bytes.isEmpty { return 0 }
 
-        let lineCount = max(1, skeleton.newlineIndices.count + 1)
+        let lineCount = storage.hardLineCount
         let scanLines = min(100, lineCount)
 
         func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
@@ -124,7 +124,7 @@ final class KSyntaxParserIni: KSyntaxParser {
         var colonCount = 0
 
         for lineIndex in 0..<scanLines {
-            let lr = skeleton.lineRange(at: lineIndex)
+            let lr = storage.lineRange(atLineIndex: lineIndex)
             var i = lr.lowerBound
             let end = lr.upperBound
 
@@ -167,7 +167,7 @@ final class KSyntaxParserIni: KSyntaxParser {
         let bytes = skeleton.bytes
         if bytes.isEmpty { return [] }
 
-        let lineCount = max(1, skeleton.newlineIndices.count + 1)
+        let lineCount = storage.hardLineCount
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(64)
@@ -175,7 +175,7 @@ final class KSyntaxParserIni: KSyntaxParser {
         func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
 
         for lineIndex in 0..<lineCount {
-            let lr = skeleton.lineRange(at: lineIndex)
+            let lr = storage.lineRange(atLineIndex: lineIndex)
             var i = lr.lowerBound
             let end = lr.upperBound
 
@@ -213,10 +213,10 @@ final class KSyntaxParserIni: KSyntaxParser {
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
-        let caretLine = skeleton.lineIndex(at: clamped)
+        let caretLine = storage.lineIndex(at: clamped)
 
         let maxBackLines = 1000
-        let lineCount = max(1, skeleton.newlineIndices.count + 1)
+        let lineCount = storage.hardLineCount
 
         func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
 
@@ -224,7 +224,7 @@ final class KSyntaxParserIni: KSyntaxParser {
         var line = min(caretLine, lineCount - 1)
 
         while line >= 0 && scanned < maxBackLines {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             var i = lr.lowerBound
             let end = lr.upperBound
 

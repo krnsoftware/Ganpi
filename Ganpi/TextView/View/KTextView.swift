@@ -2358,8 +2358,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             let isPureLine: Bool
         }
 
-        let skeleton = textStorage.skeletonString
-        let newlines = skeleton.newlineIndices
+        let newlines = textStorage.newlineIndices
         let docLen = textStorage.count
 
         func startOfLine(_ line: Int) -> Int? {

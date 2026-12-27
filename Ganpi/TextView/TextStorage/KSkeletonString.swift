@@ -23,25 +23,9 @@ final class KSkeletonString {
     
     // MARK: - Properties.
     private var _bytes: [UInt8] = []
-    private var _newlineCache: [Int]? = nil
     
     var bytes:[UInt8]  { _bytes }
     var count: Int { _bytes.count }
-    
-    // 改行コード("\n")のoffsetを全て返す。昇順。
-    var newlineIndices: [Int] {
-        if let cache = _newlineCache { return cache }
-        
-        let res = Self.indicesOfCharacter(in: _bytes, range: 0..<_bytes.count, target: FC.lf)
-        _newlineCache = res
-        return res
-    }
-    
-    // 行頭のインデックスを全て返す。昇順。
-    // キャッシュされないため頻繁に呼び出す場合はnewlineIndicesを使用すること。
-    var lineStartIndices: [Int] {
-        [0] + newlineIndices.map { $0 + 1 }
-    }
     
     // MARK: - Static functions
     
@@ -64,7 +48,7 @@ final class KSkeletonString {
     
 
 
-    static func indicesOfCharacter(in buffer: [UInt8], range: Range<Int>, target: UInt8) -> [Int] {
+    private static func indicesOfCharacter(in buffer: [UInt8], range: Range<Int>, target: UInt8) -> [Int] {
         guard range.lowerBound >= 0,
               range.upperBound <= buffer.count,
               range.lowerBound < range.upperBound else { return [] }
@@ -113,8 +97,6 @@ final class KSkeletonString {
         let addition = Self.convertCharactersToApproximateUTF8(newCharacters)
         
         _bytes.replaceSubrange(range, with: addition)
-        
-        _newlineCache = nil
     }
     
     
@@ -155,6 +137,11 @@ final class KSkeletonString {
     
     // MARK: - Scan utilities
     
+    // 指定バイトの出現位置を昇順で返す。改行位置のキャッシュはKTextStorageが管理する。
+    func indices(of byte: UInt8) -> [Int] {
+        Self.indicesOfCharacter(in: _bytes, range: 0..<count, target: byte)
+    }
+
     // 字句走査などについての関数群
     // 指定range内で最初に見つかった byte の index を返す。見つからなければ nil。
     func firstIndex(of byte: UInt8, in range: Range<Int>) -> Int? {
@@ -451,66 +438,6 @@ final class KSkeletonString {
         return rlen - wlen
     }
     
-    // 指定された文字インデックスの含まれる物理行の行番号を返す。0開始。
-    func lineIndex(at characterIndex: Int) -> Int {
-        var lo = 0, hi = newlineIndices.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if newlineIndices[mid] < characterIndex { lo = mid + 1 } else { hi = mid }
-        }
-        return lo
-    }
-    
-    // 指定された行インデックスの行のRangeを返す。末尾の改行を含まない。
-    func lineRange(at lineIndex: Int) -> Range<Int> {
-        let start: Int
-        if lineIndex == 0 {
-            start = 0
-        } else {
-            start = newlineIndices[lineIndex - 1] + 1
-        }
-
-        let end: Int
-        if lineIndex < newlineIndices.count {
-            end = newlineIndices[lineIndex]
-        } else {
-            end = bytes.count
-        }
-
-        return start..<end
-    }
-    
-    // 指定されたLFの場所を返す。
-    func newlineIndex(after lineIndex: Int) -> Int? {
-        guard lineIndex < newlineIndices.count else { return nil }
-        return newlineIndices[lineIndex]
-    }
-    
-    // rangeで指定された領域を含む行の行頭から行末までを返す。末尾の改行を含まない。
-    func lineRange(contains range: Range<Int>) -> Range<Int> {
-        let startIndex = range.lowerBound
-        let endIndex = (range.upperBound > startIndex) ? range.upperBound - 1 : startIndex
-
-        let firstLine = lineIndex(at: startIndex)
-        let lastLine  = lineIndex(at: endIndex)
-
-        let start: Int
-        if firstLine == 0 {
-            start = 0
-        } else {
-            start = newlineIndices[firstLine - 1] + 1
-        }
-
-        let end: Int
-        if lastLine < newlineIndices.count {
-            end = newlineIndices[lastLine]
-        } else {
-            end = count
-        }
-
-        return start..<end
-    }
-
 }
 
 

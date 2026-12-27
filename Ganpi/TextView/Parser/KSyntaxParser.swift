@@ -329,7 +329,7 @@ class KSyntaxParser {
     let completionWords: [[UInt8]]
     private let _theme: [KFunctionalColor: NSColor]
     private var _dirtyLineRange: Range<Int>? = nil
-    private var _lastSkeletonLineCount: Int = 0
+    private var _lastHardLineCount: Int = 0
     private var _pendingLineDelta: Int = 0
     private var _pendingSpliceIndex: Int = 0
     
@@ -352,29 +352,28 @@ class KSyntaxParser {
     func noteEdit(oldRange: Range<Int>, newCount: Int) {
         markCompletionDirty()
 
-        let skeleton = storage.skeletonString
-        let currentLineCount = skeletonLineCount()
+        let currentLineCount = storage.hardLineCount
 
-        if _lastSkeletonLineCount == 0 {
-            _lastSkeletonLineCount = currentLineCount
+        if _lastHardLineCount == 0 {
+            _lastHardLineCount = currentLineCount
             _dirtyLineRange = 0..<currentLineCount
             return
         }
 
-        let oldLineCount = _lastSkeletonLineCount
-        _lastSkeletonLineCount = currentLineCount
+        let oldLineCount = _lastHardLineCount
+        _lastHardLineCount = currentLineCount
 
         // 行数が変わった場合は差分情報を保持し、dirty は局所に閉じ込める
         if currentLineCount != oldLineCount {
             _pendingLineDelta = currentLineCount - oldLineCount
 
-            let clamped = min(oldRange.lowerBound, skeleton.count)
-            let editedLine = skeleton.lineIndex(at: clamped)
+            let clamped = min(oldRange.lowerBound, storage.count)
+            let editedLine = storage.lineIndex(at: clamped)
 
             // spliceIndex 推定：
             // - 行頭での改行/改行削除はその行自身が動くので editedLine
             // - それ以外（行途中/行末の改行、行末のLF削除）は editedLine+1 側が動く
-            let lineRange = skeleton.lineRange(at: min(editedLine, max(0, currentLineCount - 1)))
+            let lineRange = storage.lineRange(atLineIndex: min(editedLine, max(0, currentLineCount - 1)))
             let atLineStart = (clamped == lineRange.lowerBound)
 
             var spliceIndex = atLineStart ? editedLine : (editedLine + 1)
@@ -391,7 +390,7 @@ class KSyntaxParser {
         }
 
         // 行数が変わらない編集は従来どおり局所 dirty
-        let editedLine = skeleton.lineIndex(at: oldRange.lowerBound)
+        let editedLine = storage.lineIndex(at: oldRange.lowerBound)
         let fromLine = max(0, min(editedLine, currentLineCount - 1))
         let toLine = min(currentLineCount, fromLine + 1) // exclusive
         mergeDirtyLineRange(from: fromLine, to: toLine)
@@ -490,12 +489,6 @@ class KSyntaxParser {
         return KAttributedSpan(range: range, attributes: [.foregroundColor: color(role)])
     }
     
-    // 現在の skeleton に基づく物理行数（最低1）
-    func skeletonLineCount() -> Int {
-        let skeleton = storage.skeletonString
-        return max(1, skeleton.newlineIndices.count + 1)
-    }
-    
     private func mergeDirtyLineRange(from: Int, to: Int) {
         let r = from..<to
         if let existing = _dirtyLineRange {
@@ -508,9 +501,8 @@ class KSyntaxParser {
     }
 
     func consumeRescanPlan(for range: Range<Int>) -> (startLine: Int, minLine: Int, spliceIndex: Int, lineDelta: Int) {
-        let skeleton = storage.skeletonString
-        let clamped = min(range.lowerBound, skeleton.count)
-        let requestedLine = skeleton.lineIndex(at: clamped)
+        let clamped = min(range.lowerBound, storage.count)
+        let requestedLine = storage.lineIndex(at: clamped)
 
         var startLine = max(0, requestedLine - 1)
         var minLine = requestedLine
@@ -555,7 +547,7 @@ class KSyntaxParser {
     // 戻り値: バッファを作り直した（＝行数が変わった）場合 true
     @discardableResult
     func syncLineBuffer<T>(lines: inout [T], make: () -> T) -> Bool {
-        let count = skeletonLineCount()
+        let count = storage.hardLineCount
 
         if lines.count == count {
             return false

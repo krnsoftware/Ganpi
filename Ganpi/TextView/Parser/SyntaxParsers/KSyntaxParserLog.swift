@@ -142,11 +142,11 @@ final class KSyntaxParserLog: KSyntaxParser {
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
 
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
         if lineRange.isEmpty { return [] }
 
-        let startLine = skeleton.lineIndex(at: lineRange.lowerBound)
-        let endLine = skeleton.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
+        let startLine = storage.lineIndex(at: lineRange.lowerBound)
+        let endLine = storage.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
 
         var spans: [KAttributedSpan] = []
         spans.reserveCapacity(64)
@@ -159,7 +159,7 @@ final class KSyntaxParserLog: KSyntaxParser {
         }
 
         for line in startLine...endLine {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
             let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
@@ -287,8 +287,8 @@ final class KSyntaxParserLog: KSyntaxParser {
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
-        let lineIndex = skeleton.lineIndex(at: clamped)
-        let lr = skeleton.lineRange(at: lineIndex)
+        let lineIndex = storage.lineIndex(at: clamped)
+        let lr = storage.lineRange(atLineIndex: lineIndex)
         if lr.isEmpty { return (nil, nil) }
 
         func trimmed(_ r: Range<Int>) -> String {
@@ -347,7 +347,7 @@ final class KSyntaxParserLog: KSyntaxParser {
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
         let skeleton = storage.skeletonString
         let bytes = skeleton.bytes
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
 
         let startLine: Int
@@ -355,8 +355,8 @@ final class KSyntaxParserLog: KSyntaxParser {
         if let r = range {
             let a = max(0, min(r.lowerBound, bytes.count))
             let b = max(0, min(max(r.upperBound - 1, r.lowerBound), bytes.count))
-            startLine = skeleton.lineIndex(at: a)
-            endLine = skeleton.lineIndex(at: b)
+            startLine = storage.lineIndex(at: a)
+            endLine = storage.lineIndex(at: b)
         } else {
             startLine = 0
             endLine = lineCount - 1
@@ -366,7 +366,7 @@ final class KSyntaxParserLog: KSyntaxParser {
         items.reserveCapacity(64)
 
         for line in startLine...endLine {
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
             let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)

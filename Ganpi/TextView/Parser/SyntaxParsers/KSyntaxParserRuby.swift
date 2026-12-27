@@ -185,11 +185,11 @@ final class KSyntaxParserRuby: KSyntaxParser {
         if range.isEmpty { return [] }
 
         let skeleton = storage.skeletonString
-        let lineIndex = skeleton.lineIndex(at: range.lowerBound)
+        let lineIndex = storage.lineIndex(at: range.lowerBound)
 
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
 
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let paintRange = range.clamped(to: lineRange)
         if paintRange.isEmpty { return [] }
 
@@ -433,7 +433,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
         let n = bytes.count
         if n == 0 { return [] }
 
-        let newlineIndices = skeleton.newlineIndices
+        let newlineIndices = storage.newlineIndices
 
         let classBytes = Array("class".utf8)
         let moduleBytes = Array("module".utf8)
@@ -632,7 +632,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
         }
 
         // caret が __END__ より後ろなら「範囲外」扱い
-        let caretLine = skeleton.lineIndex(at: clamped)
+        let caretLine = storage.lineIndex(at: clamped)
         if caretLine > 0, caretLine - 1 < _lines.count {
             if _lines[caretLine - 1].endState == .afterEnd { return (nil, nil) }
         }
@@ -733,7 +733,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             if startState == .neutral {
-                let lr = skeleton.lineRange(at: line)
+                let lr = storage.lineRange(atLineIndex: line)
                 let start = lr.lowerBound
                 let end = lr.upperBound
 
@@ -767,11 +767,10 @@ final class KSyntaxParserRuby: KSyntaxParser {
     // MARK: - Line scan
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .neutral
 
         for line in startLine..<_lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let oldEndState = _lines[line].endState
             let newEndState = scanOneLine(lineRange: lineRange, startState: state)

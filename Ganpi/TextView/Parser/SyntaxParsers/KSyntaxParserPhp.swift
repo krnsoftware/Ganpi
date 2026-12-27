@@ -85,11 +85,10 @@ final class KSyntaxParserPhp: KSyntaxParser {
         ensureUpToDate(for: range)
         guard !range.isEmpty else { return [] }
 
-        let skeleton = storage.skeletonString
-        let lineIndex = skeleton.lineIndex(at: range.lowerBound)
+        let lineIndex = storage.lineIndex(at: range.lowerBound)
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
 
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let paintRange = range.clamped(to: lineRange)
         if paintRange.isEmpty { return [] }
 
@@ -381,14 +380,13 @@ final class KSyntaxParserPhp: KSyntaxParser {
     // MARK: - Private (scan)
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         if _lines.isEmpty { return }
 
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .html
 
         var line = startLine
         while line < _lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let old = _lines[line].endState
             let new = parseLine(lineRange: lineRange,

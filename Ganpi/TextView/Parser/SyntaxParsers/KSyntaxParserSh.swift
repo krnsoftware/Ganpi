@@ -97,11 +97,10 @@ final class KSyntaxParserSh: KSyntaxParser {
 
         ensureUpToDate(for: range)
 
-        let skeleton = storage.skeletonString
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
         guard !lineRange.isEmpty else { return [] }
 
-        let lineIndex = skeleton.lineIndex(at: lineRange.lowerBound)
+        let lineIndex = storage.lineIndex(at: lineRange.lowerBound)
 
         // ★重要：case/quote/$(...) は「数十行前の状態」に依存し得る。
         // 直前1行だけだと startState が neutral のままになり、対策が発火しない。
@@ -184,7 +183,7 @@ final class KSyntaxParserSh: KSyntaxParser {
         // endState を参照するため、全文を一度 up-to-date にしておく
         ensureUpToDate(for: 0..<n)
 
-        let newlineIndices = skeleton.newlineIndices
+        let newlineIndices = storage.newlineIndices
 
         let functionBytes = Array("function".utf8)
 
@@ -309,14 +308,13 @@ final class KSyntaxParserSh: KSyntaxParser {
     // MARK: - Scanning
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         if _lines.isEmpty { return }
 
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .neutral
 
         var line = startLine
         while line < _lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let old = _lines[line].endState
             let new = scanOneLine(lineRange: lineRange, startState: state)

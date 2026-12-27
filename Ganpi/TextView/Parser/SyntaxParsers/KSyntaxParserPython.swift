@@ -84,12 +84,11 @@ final class KSyntaxParserPython: KSyntaxParser {
         ensureUpToDate(for: range)
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
-        let lineIndex = skeleton.lineIndex(at: range.lowerBound)
+        let lineIndex = storage.lineIndex(at: range.lowerBound)
 
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
 
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let paintRange = range.clamped(to: lineRange)
         if paintRange.isEmpty { return [] }
 
@@ -220,7 +219,7 @@ final class KSyntaxParserPython: KSyntaxParser {
         }
 
         for lineIndex in 0..<_lines.count {
-            let lineRange = skeleton.lineRange(at: lineIndex)
+            let lineRange = storage.lineRange(atLineIndex: lineIndex)
             if lineRange.isEmpty { continue }
 
             let startState: KEndState = (lineIndex > 0) ? _lines[lineIndex - 1].endState : .neutral
@@ -321,7 +320,7 @@ final class KSyntaxParserPython: KSyntaxParser {
         let safeIndex = min(max(0, index), max(0, n - 1))
         ensureUpToDate(for: safeIndex..<(safeIndex + 1))
 
-        let caretLine = skeleton.lineIndex(at: safeIndex)
+        let caretLine = storage.lineIndex(at: safeIndex)
         if _lines.isEmpty { return (nil, nil) }
 
         let maxBackLines = 1000
@@ -386,7 +385,7 @@ final class KSyntaxParserPython: KSyntaxParser {
         }
 
         // caret行の indent を基準に「包含」っぽいものだけ拾う
-        let caretLineRange = skeleton.lineRange(at: caretLine)
+        let caretLineRange = storage.lineRange(atLineIndex: caretLine)
         let caretIndent = indentColumn(lineStart: caretLineRange.lowerBound, end: caretLineRange.upperBound)
 
         var innerRange: Range<Int>? = nil
@@ -410,7 +409,7 @@ final class KSyntaxParserPython: KSyntaxParser {
             }()
 
             if startState == .neutral {
-                let lr = skeleton.lineRange(at: line)
+                let lr = storage.lineRange(atLineIndex: line)
                 let start = lr.lowerBound
                 let end = lr.upperBound
 
@@ -483,14 +482,13 @@ final class KSyntaxParserPython: KSyntaxParser {
     // MARK: - Private (scan)
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         if _lines.isEmpty { return }
 
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .neutral
 
         var line = startLine
         while line < _lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let old = _lines[line].endState
             let new = parseLine(lineRange: lineRange,

@@ -113,11 +113,10 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
         ensureUpToDate(for: range)
 
-        let skeleton = storage.skeletonString
-        let lineRange = skeleton.lineRange(contains: range)
+        let lineRange = storage.lineRange(contains: range)
         if lineRange.isEmpty { return [] }
 
-        let lineIndex = skeleton.lineIndex(at: lineRange.lowerBound)
+        let lineIndex = storage.lineIndex(at: lineRange.lowerBound)
 
         // JS/TS はテンプレートリテラルやブロックコメントがあるので、少し遡って状態を安定させる
         if !_lines.isEmpty {
@@ -175,7 +174,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
         ensureUpToDate(for: 0..<n)
 
-        let lineCount = max(1, skeleton.newlineIndices.count + 1)
+        let lineCount = storage.hardLineCount
 
         func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
 
@@ -217,7 +216,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
             if startState != .neutral { continue }
 
-            let lr = skeleton.lineRange(at: line)
+            let lr = storage.lineRange(atLineIndex: line)
             var i = lr.lowerBound
             let end = lr.upperBound
 
@@ -333,7 +332,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
         }
 
         let bytes = skeleton.bytes
-        let caretLine = skeleton.lineIndex(at: clamped)
+        let caretLine = storage.lineIndex(at: clamped)
 
         var outerRange: Range<Int>? = nil
         var innerText: String? = nil
@@ -459,7 +458,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             }()
 
             if startState == .neutral {
-                let lr = skeleton.lineRange(at: line)
+                let lr = storage.lineRange(atLineIndex: line)
                 var p = lr.lowerBound
                 let end = lr.upperBound
 
@@ -503,13 +502,12 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
     // MARK: - Line scan
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         var state: KEndState = (startLine > 0 && startLine - 1 < _lines.count) ? _lines[startLine - 1].endState : .neutral
 
         if _lines.isEmpty { return }
 
         for line in startLine..<_lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let oldEndState = _lines[line].endState
             let newEndState = scanOneLine(lineRange: lineRange, startState: state)

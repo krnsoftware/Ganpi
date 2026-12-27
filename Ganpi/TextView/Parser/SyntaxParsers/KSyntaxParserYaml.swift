@@ -81,11 +81,10 @@ final class KSyntaxParserYaml: KSyntaxParser {
         ensureUpToDate(for: range)
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
-        let lineIndex = skeleton.lineIndex(at: range.lowerBound)
+        let lineIndex = storage.lineIndex(at: range.lowerBound)
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
 
-        let lineRange = skeleton.lineRange(at: lineIndex)
+        let lineRange = storage.lineRange(atLineIndex: lineIndex)
         let paintRange = range.clamped(to: lineRange)
         if paintRange.isEmpty { return [] }
 
@@ -148,11 +147,11 @@ final class KSyntaxParserYaml: KSyntaxParser {
         var blockScalarBaseIndent = 0
         var blockScalarContentIndent = -1 // -1 means unknown
 
-        let lineCount = skeletonLineCount()
+        let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
 
         for line in 0..<lineCount {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
             let start = lineRange.lowerBound
             let end = lineRange.upperBound
             if start >= end { continue }
@@ -320,14 +319,13 @@ final class KSyntaxParserYaml: KSyntaxParser {
     // MARK: - Private
 
     private func scanFrom(line startLine: Int, minLine: Int) {
-        let skeleton = storage.skeletonString
         if _lines.isEmpty { return }
 
         var state: KEndState = (startLine > 0) ? _lines[startLine - 1].endState : .neutral
 
         var line = startLine
         while line < _lines.count {
-            let lineRange = skeleton.lineRange(at: line)
+            let lineRange = storage.lineRange(atLineIndex: line)
 
             let old = _lines[line].endState
             let new = parseLine(lineRange: lineRange,

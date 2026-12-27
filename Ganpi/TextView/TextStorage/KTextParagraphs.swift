@@ -139,7 +139,7 @@ class KTextParagraphs {
 
     // 段落（=行）数。"" は 1行、"\n" は 2行。
     var count: Int {
-        _storage.skeletonString.newlineIndices.count + 1
+        _storage.hardLineCount
     }
 
     // i行目(0始まり)のKTextParagraphをオンデマンド生成して返す（LFは含まない）
@@ -147,7 +147,7 @@ class KTextParagraphs {
     subscript(_ index: Int) -> KTextParagraph {
         precondition(index >= 0 && index < count)
         
-        let lineRange = _storage.skeletonString.lineRange(at: index)
+        let lineRange = _storage.lineRange(atLineIndex: index)
         return KTextParagraph(storage: _storage, range: lineRange)
     }
 
@@ -157,7 +157,7 @@ class KTextParagraphs {
             return nil
         }
         
-        return _storage.skeletonString.lineIndex(at: index)
+        return _storage.lineIndex(at: index)
     }
 
     // rangeを含むparagraphのindexの範囲を返す。
