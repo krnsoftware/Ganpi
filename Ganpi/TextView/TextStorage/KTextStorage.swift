@@ -135,13 +135,7 @@ protocol KTextStorageWritable: KTextStorageCommon {
     var baseFont: NSFont { get set }
 
     @discardableResult
-    func replaceCharacters(in range: Range<Int>, with characters: [Character]) -> Bool
-    
-    @discardableResult
     func replaceString(in range: Range<Int>, with newString: String) -> Bool
-
-    @discardableResult
-    func insertCharacters(_ characters: [Character], at index: Int) -> Bool
 
     @discardableResult
     func insertCharacter(_ character: Character, at index: Int) -> Bool
@@ -151,6 +145,9 @@ protocol KTextStorageWritable: KTextStorageCommon {
 
     @discardableResult
     func deleteCharacters(in range: Range<Int>) -> Bool
+
+    @discardableResult
+    func swapAdjacentCharacters(at index: Int) -> Bool
 }
 
 // 両対応型（明示的に定義）
@@ -178,7 +175,7 @@ final class KTextStorage: KTextStorageProtocol {
     // MARK: - Properties
     
     // data.
-    private(set) var _characters: [Character] = []
+    private var _characters: [Character] = []
     private var _observers: [KObserverEntry] = []
     private lazy var _parser: KSyntaxParser = KSyntaxParserPlain(storage: self)
     private var _skeletonString: KSkeletonString = .init()
@@ -222,13 +219,8 @@ final class KTextStorage: KTextStorageProtocol {
             return newString
         }
         set {
-            replaceCharacters(in: 0..<_characters.count, with: Array(newValue))
+            replaceString(in: 0..<count, with: newValue)
         }
-    }
-    
-    var characters: [Character] {
-        get { _characters }
-        set { replaceCharacters(in: 0..<_characters.count, with: newValue) }
     }
     
     // 現行実体を使うKTextStorage+Scanningの内部実装用。読み取りプロトコルには公開しない。
@@ -381,7 +373,7 @@ final class KTextStorage: KTextStorageProtocol {
     
     // 最終的に全ての文字列の変更はこのメソッドを通じて行う。
     @discardableResult
-    func replaceCharacters(in range: Range<Int>, with newCharacters: [Character]) -> Bool {
+    private func replaceCharacters(in range: Range<Int>, with newCharacters: [Character]) -> Bool {
         guard range.lowerBound >= 0,
               range.upperBound <= _characters.count,
               range.lowerBound <= range.upperBound else {
@@ -444,18 +436,13 @@ final class KTextStorage: KTextStorageProtocol {
     }
     
     @discardableResult
-    func insertCharacters(_ newCharacters: [Character], at index: Int) -> Bool {
-        replaceCharacters(in: index..<index, with: newCharacters)
-    }
-    
-    @discardableResult
     func insertCharacter(_ newCharacter: Character, at index: Int) -> Bool {
-        insertCharacters([newCharacter], at: index)
+        replaceCharacters(in: index..<index, with: [newCharacter])
     }
     
     @discardableResult
     func insertString(_ newString: String, at index: Int) -> Bool {
-        insertCharacters(Array(newString), at: index)
+        replaceString(in: index..<index, with: newString)
     }
     
     @discardableResult
@@ -463,6 +450,14 @@ final class KTextStorage: KTextStorageProtocol {
         replaceCharacters(in: range, with: [])
     }
     
+    // 現行実体では、連結して再分割せずに隣接する2つの文字を交換する。
+    @discardableResult
+    func swapAdjacentCharacters(at index: Int) -> Bool {
+        guard index >= 0, index < count - 1 else { return false }
+        return replaceCharacters(in: index..<(index + 2),
+                                 with: [_characters[index + 1], _characters[index]])
+    }
+
     subscript(index: Int) -> Character? {
         guard index >= 0, index < _characters.count else { return nil }
         return _characters[index]
@@ -767,7 +762,7 @@ final class KTextStorage: KTextStorageProtocol {
 
         // 範囲外アクセス防止
         if rangeA.lowerBound < 0 || rangeB.lowerBound < 0 ||
-           rangeA.upperBound > characters.count || rangeB.upperBound > characters.count {
+           rangeA.upperBound > count || rangeB.upperBound > count {
             log("equals: out of range.", from: self)
             return false
         }
@@ -775,7 +770,7 @@ final class KTextStorage: KTextStorageProtocol {
         // [Character]を直接比較
         let len = rangeA.count
         for i in 0..<len {
-            if characters[rangeA.lowerBound + i] != characters[rangeB.lowerBound + i] {
+            if _characters[rangeA.lowerBound + i] != _characters[rangeB.lowerBound + i] {
                 return false
             }
         }
@@ -786,7 +781,7 @@ final class KTextStorage: KTextStorageProtocol {
     
     func hash(of range: Range<Int>) -> Int {
         // 範囲チェック
-        if range.lowerBound < 0 || range.upperBound > characters.count {
+        if range.lowerBound < 0 || range.upperBound > count {
             log("hash(of:): out of range.", from: self)
             return 0
         }
@@ -796,7 +791,7 @@ final class KTextStorage: KTextStorageProtocol {
         var i = range.lowerBound
         // Character は Hashable。コピーせずに combine できる
         while i < range.upperBound {
-            hasher.combine(characters[i])
+            hasher.combine(_characters[i])
             i += 1
         }
         return hasher.finalize()

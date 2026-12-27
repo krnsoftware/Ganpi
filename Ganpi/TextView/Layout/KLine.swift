@@ -758,7 +758,7 @@ final class KLines: CustomStringConvertible {
         guard let textStorageRef = _textStorageRef else { print("\(#function) - textStorageRef is nil (\(linesCount)"); return}
         for i in 0..<linesCount {
             if let line = self[i] {
-                let string = String(textStorageRef.characterSlice[line.range])
+                let string = textStorageRef.string(in: line.range)
                 print("KLine: No.\(i) - \(string)")
             }
             

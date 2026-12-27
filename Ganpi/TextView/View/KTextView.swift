@@ -1034,7 +1034,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         if _prepareDraggingText, let dragStartPoint = _dragStartPoint {
             let dragDistance: CGFloat = hypot(location.x - dragStartPoint.x, location.y - dragStartPoint.y)
             if dragDistance >= _minimumDragDistance {
-                let str = String(textStorage.characterSlice[selectionRange])
+                let str = textStorage.string(in: selectionRange)
                 let pasteboardItem = NSPasteboardItem()
                 pasteboardItem.setString(str, forType: .string)
                 
@@ -1328,18 +1328,18 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         if isSenderMyself && selectionRange.contains(dropIndex) { return false }
 
         if isOptionKeyPressed || !isSenderMyself { // .copy
-            textStorage.replaceCharacters(in: dropIndex..<dropIndex, with: Array(droppedString))
+            textStorage.replaceString(in: dropIndex..<dropIndex, with: droppedString)
             selectionRange = dropIndex..<dropIndex + droppedString.count
         } else { // .move
             if isSenderMyself {
                 if dropIndex < selectionRange.lowerBound {
-                    textStorage.replaceCharacters(in: selectionRange, with: Array(""))
-                    textStorage.replaceCharacters(in: dropIndex..<dropIndex, with: Array(droppedString))
+                    textStorage.deleteCharacters(in: selectionRange)
+                    textStorage.replaceString(in: dropIndex..<dropIndex, with: droppedString)
                     selectionRange = dropIndex..<dropIndex + droppedString.count
                 } else {
                     let selectionLengh = selectionRange.upperBound - selectionRange.lowerBound
-                    textStorage.replaceCharacters(in: selectionRange, with: Array(""))
-                    textStorage.replaceCharacters(in: dropIndex - selectionLengh..<dropIndex - selectionLengh, with: Array(droppedString))
+                    textStorage.deleteCharacters(in: selectionRange)
+                    textStorage.replaceString(in: dropIndex - selectionLengh..<dropIndex - selectionLengh, with: droppedString)
                     selectionRange = dropIndex - selectionLengh..<dropIndex - selectionLengh + droppedString.count
                 }
             }
@@ -1924,7 +1924,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         let s = rawString.normalizedString
         //log("string:\(Array(s))", from: self)
-        textStorage.replaceCharacters(in: range, with: Array(s))
+        textStorage.replaceString(in: range, with: s)
 
         _markedTextRange = nil
         _markedText = NSAttributedString()
@@ -1952,7 +1952,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         // 選択範囲がある場合は、その部分を削除しておく。
         if selectionRange.count > 0 {
-            textStorage.replaceCharacters(in: selectionRange, with: [])
+            textStorage.deleteCharacters(in: selectionRange)
             selectionRange = selectionRange.lowerBound..<selectionRange.lowerBound
         }
 
@@ -2029,13 +2029,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
         guard let swiftRange = Range(range),
-              swiftRange.upperBound <= textStorage.count,
-              let chars = textStorage[swiftRange] else {
+              swiftRange.lowerBound >= 0, swiftRange.upperBound <= textStorage.count else {
             return nil
         }
 
         actualRange?.pointee = range
-        return NSAttributedString(string: String(chars))
+        return NSAttributedString(string: textStorage.string(in: swiftRange))
     }
 
     func characterIndex(for point: NSPoint) -> Int {
@@ -4123,7 +4122,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard let left = textStorage[replace.lowerBound], let right = textStorage[replace.lowerBound + 1] else { log("left or right char is nil.",from:self); return }
         // if target characters contain LF, no transpose.
         if left == "\n" || right == "\n" { return }
-        textStorage.replaceCharacters(in: replace, with: [right, left])
+        textStorage.swapAdjacentCharacters(at: replace.lowerBound)
         caretIndex = replace.lowerBound + 1
     }
     
@@ -4323,14 +4322,14 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     @IBAction func cut(_ sender: Any?) {
         copy(sender)
         
-        textStorage.replaceCharacters(in: selectionRange, with: [])
+        textStorage.deleteCharacters(in: selectionRange)
     }
     
     @IBAction func copy(_ sender: Any?) {
         if selectionRange.isEmpty { return }
         
-        guard let slicedCharacters = textStorage[selectionRange] else { return }
-        let selectedText = String(slicedCharacters)
+        guard selectionRange.lowerBound >= 0, selectionRange.upperBound <= textStorage.count else { return }
+        let selectedText = textStorage.string(in: selectionRange)
         
         let buffer = KClipBoardBuffer.shared
         buffer.append()
@@ -4349,7 +4348,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         _yankSelection = selectionRange
         buffer.beginCycle()
         let string = buffer.currentBuffer
-        textStorage.replaceCharacters(in: selectionRange, with: Array(string))
+        textStorage.replaceString(in: selectionRange, with: string)
         
     }
     
@@ -4370,7 +4369,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         buffer.beginCycle()
         let pasteString = buffer.currentBuffer
         let removedString = textStorage.string(in: selectionRange)
-        textStorage.replaceCharacters(in: selectionRange, with: Array(pasteString))
+        textStorage.replaceString(in: selectionRange, with: pasteString)
         
         if removedString.count == 0 { return }
         
