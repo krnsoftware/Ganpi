@@ -101,6 +101,14 @@ protocol KTextStorageReadable: KTextStorageCommon {
     var caretWordSeparators: [UInt8] { get }
     
     func string(in range:Range<Int>) -> String
+
+    // 文字単位の検索・比較・字句走査。Skeletonの表現には依存しない。
+    func ascii(at index: Int) -> UInt8?
+    func find(_ needle: String, in range: Range<Int>, direction: KDirection) -> Range<Int>?
+    func compare(_ range: Range<Int>, with string: String) -> Int?
+    func scan(in range: Range<Int>, targets: [UInt8], escape: UInt8?) -> (index: Int, ascii: UInt8)?
+    func skip(in range: Range<Int>, allowed: [UInt8], includeNonASCII: Bool, direction: KDirection) -> Range<Int>?
+
     func wordRange(at index: Int) -> Range<Int>?
     func wordRange(forCaretAt index: Int) -> Range<Int>?
     func attributedString(for range: Range<Int>, tabWidth: Int?, withoutColors: Bool) -> NSAttributedString?
