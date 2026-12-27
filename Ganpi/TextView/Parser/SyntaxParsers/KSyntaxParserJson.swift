@@ -46,6 +46,13 @@ final class KSyntaxParserJson: KSyntaxParser {
     private let _maxScanCharsForStringBounds: Int = 200_000
     private let _maxOutlineItems: Int = 5_000
 
+    private let _whitespace: [UInt8] = [FC.space, FC.tab, FC.lf, FC.cr]
+    private let _identifierBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
+    private let _numberBytes: [UInt8] = Array("0123456789.-+eE".utf8)
+    private let _digits: [UInt8] = Array("0123456789".utf8)
+    private lazy var _keywordTexts: [Int: [String]] =
+        Dictionary(grouping: keywords.map { String(decoding: $0, as: UTF8.self) }, by: { $0.count })
+
     // MARK: - Init
 
     init(storage: KTextStorageReadable) {
@@ -117,9 +124,7 @@ final class KSyntaxParserJson: KSyntaxParser {
     }
 
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
 
         if index < 0 || index > n { return nil }
         if n == 0 { return nil }
@@ -129,8 +134,8 @@ final class KSyntaxParserJson: KSyntaxParser {
         if pos == n { pos = n - 1 }
         if pos > 0 {
             // index が単語境界のことが多いので、直前を優先
-            let b = bytes[pos]
-            if !(b.isIdentPartAZ09_ || b.isAsciiDigit || b == FC.minus || b == FC.doubleQuote) {
+            let b = storage.ascii(at: pos)
+            if !isIdentifierPart(at: pos) && b != FC.minus && b != FC.doubleQuote {
                 pos = pos - 1
             }
         }
@@ -148,12 +153,12 @@ final class KSyntaxParserJson: KSyntaxParser {
         }
 
         // 2) keyword / identifier
-        if let r = asciiIdentifierRange(bytes: bytes, at: pos) {
+        if let r = asciiIdentifierRange(at: pos) {
             return r
         }
 
         // 3) number
-        if let r = numberRange(bytes: bytes, at: pos) {
+        if let r = numberRange(at: pos) {
             return r
         }
 
@@ -161,9 +166,7 @@ final class KSyntaxParserJson: KSyntaxParser {
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
@@ -217,9 +220,7 @@ final class KSyntaxParserJson: KSyntaxParser {
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return [] }
 
         let target: Range<Int> = {
@@ -249,16 +250,6 @@ final class KSyntaxParserJson: KSyntaxParser {
 
         var objectDepth = 0
 
-        var inString = false
-        var isEscaped = false
-        var stringStart = 0
-        var stringIsCandidateKey = false
-
-        @inline(__always)
-        func isWhitespace(_ b: UInt8) -> Bool {
-            b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr
-        }
-
         @inline(__always)
         func objectLevel() -> Int {
             // root object の key を level 0 に揃える
@@ -268,64 +259,27 @@ final class KSyntaxParserJson: KSyntaxParser {
         var i = target.lowerBound
         let end = target.upperBound
 
-        while i < end {
-            let b = bytes[i]
-
-            if inString {
-                if isEscaped {
-                    isEscaped = false
-                    i += 1
-                    continue
-                }
-                if b == FC.backSlash {
-                    isEscaped = true
-                    i += 1
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    inString = false
-
-                    if stringIsCandidateKey {
-                        // "key" の直後の ':' を探す（空白/改行は許容）
-                        var p = i + 1
-                        while p < end, isWhitespace(bytes[p]) { p += 1 }
-                        if p < end, bytes[p] == FC.colon {
-                            // outline に追加（nameRange は引用符を含めない）
-                            let nameRange = (stringStart + 1)..<i
-                            items.append(KOutlineItem(kind: .module,
-                                                      nameRange: nameRange,
-                                                      level: objectLevel(),
-                                                      isSingleton: false))
-                            if items.count >= _maxOutlineItems { break }
-
-                            // object は次は value を期待
-                            if !stack.isEmpty, stack[stack.count - 1].kind == .object {
-                                stack[stack.count - 1].expectKey = false
-                            }
-                        }
-                    }
-
-                    stringIsCandidateKey = false
-                    i += 1
-                    continue
-                }
-
-                i += 1
-                continue
-            }
-
-            // not in string
+        let targets = [FC.doubleQuote, FC.leftBrace, FC.rightBrace, FC.leftBracket, FC.rightBracket, FC.comma]
+        while let hit = storage.scan(in: i..<end, targets: targets, escape: nil) {
+            i = hit.index
+            let b = hit.ascii
             if b == FC.doubleQuote {
-                inString = true
-                isEscaped = false
-                stringStart = i
+                let stringStart = i
+                // 引用符内の構造文字は無視する。
+                guard let close = storage.scan(in: (i + 1)..<end, targets: [FC.doubleQuote],
+                                               escape: FC.backSlash) else { break }
+                i = close.index
 
                 if let top = stack.last, top.kind == .object, top.expectKey {
-                    stringIsCandidateKey = true
-                } else {
-                    stringIsCandidateKey = false
+                    let p = skipWhitespaceForward(from: i + 1, to: end)
+                    if p < end, storage.ascii(at: p) == FC.colon {
+                        let nameRange = (stringStart + 1)..<i
+                        items.append(KOutlineItem(kind: .module, nameRange: nameRange,
+                                                  level: objectLevel(), isSingleton: false))
+                        if items.count >= _maxOutlineItems { break }
+                        stack[stack.count - 1].expectKey = false
+                    }
                 }
-
                 i += 1
                 continue
             }
@@ -397,51 +351,15 @@ final class KSyntaxParserJson: KSyntaxParser {
     }
 
     private func scanOneLine(lineRange: Range<Int>, startState: KEndState) -> KEndState {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
-        if lineRange.isEmpty { return startState }
-
         var inString = (startState == .inString)
-        var isEscaped = false
-
         var i = lineRange.lowerBound
         let end = lineRange.upperBound
 
-        while i < end {
-            let b = bytes[i]
-
-            if inString {
-                if isEscaped {
-                    isEscaped = false
-                    i += 1
-                    continue
-                }
-                if b == FC.backSlash {
-                    isEscaped = true
-                    i += 1
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    inString = false
-                    i += 1
-                    continue
-                }
-
-                i += 1
-                continue
-            }
-
-            if b == FC.doubleQuote {
-                inString = true
-                isEscaped = false
-                i += 1
-                continue
-            }
-
-            i += 1
+        while let quote = storage.scan(in: i..<end, targets: [FC.doubleQuote],
+                                       escape: inString ? FC.backSlash : nil) {
+            inString.toggle()
+            i = quote.index + 1
         }
-
         return inString ? .inString : .neutral
     }
 
@@ -451,171 +369,69 @@ final class KSyntaxParserJson: KSyntaxParser {
     private func parseLine(lineRange: Range<Int>,
                            startState: KEndState,
                            emit: (Range<Int>, KFunctionalColor) -> Void) -> KEndState {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
-
+        let n = storage.count
         if lineRange.isEmpty { return startState }
 
         @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func isWhitespace(_ b: UInt8) -> Bool {
-            b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr
-        }
-
-        @inline(__always)
-        func isNumberPart(_ b: UInt8) -> Bool {
-            b.isAsciiDigit || b == FC.period || b == FC.minus || b == FC.plus || b == 0x65 || b == 0x45 // e/E
-        }
-
-        @inline(__always)
-        func isKeywordToken(_ start: Int, _ end: Int) -> Bool {
-            let len = end - start
-            if len <= 0 { return false }
-            for kw in keywords {
-                if kw.count != len { continue }
-                var ok = true
-                var k = 0
-                while k < len {
-                    if bytes[start + k] != kw[k] { ok = false; break }
-                    k += 1
-                }
-                if ok { return true }
-            }
-            return false
-        }
-
-        @inline(__always)
         func keyRoleForString(endingQuoteAt endQuote: Int) -> KFunctionalColor {
-            // "..." の直後に ':' が来るなら key
-            // - 見た目優先：少し先（空白/改行）だけ見る
-            var p = endQuote + 1
-            let limit = min(n, p + 64)
-            while p < limit {
-                let b = bytes[p]
-                if isWhitespace(b) {
-                    p += 1
-                    continue
-                }
-                return (b == FC.colon) ? .variable : .string
-            }
-            return .string
+            let limit = min(n, endQuote + 1 + 64)
+            let p = skipWhitespaceForward(from: endQuote + 1, to: limit)
+            return p < limit && storage.ascii(at: p) == FC.colon ? .variable : .string
         }
 
         var i = lineRange.lowerBound
         let end = lineRange.upperBound
 
-        var inString = (startState == .inString)
-        var isEscaped = false
-        var stringStart = i
+        if startState == .inString {
+            if let close = storage.scan(in: i..<end, targets: [FC.doubleQuote], escape: FC.backSlash) {
+                emit(i..<(close.index + 1), .string)
+                i = close.index + 1
+            } else {
+                emit(i..<end, .string)
+                return .inString
+            }
+        }
 
         while i < end {
-            let b = bytes[i]
+            let b = storage.ascii(at: i)
 
-            if inString {
-                if isEscaped {
-                    isEscaped = false
-                    i += 1
-                    continue
-                }
-                if b == FC.backSlash {
-                    isEscaped = true
-                    i += 1
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    // 文字列終端（閉じ）
-                    emit(stringStart..<(i + 1), .string)
-                    inString = false
-                    i += 1
-                    continue
-                }
-
-                i += 1
-                continue
-            }
-
-            // ---- string
+            // 文字列
             if b == FC.doubleQuote {
-                stringStart = i
-                var j = i + 1
-                var esc = false
-
-                while j < end {
-                    let bj = bytes[j]
-                    if esc {
-                        esc = false
-                        j += 1
-                        continue
-                    }
-                    if bj == FC.backSlash {
-                        esc = true
-                        j += 1
-                        continue
-                    }
-                    if bj == FC.doubleQuote {
-                        let role = keyRoleForString(endingQuoteAt: j)
-                        emit(i..<(j + 1), role)
-                        i = j + 1
-                        break
-                    }
-                    j += 1
-                }
-
-                if j >= end {
-                    // 未閉鎖：行末まで string 扱い
+                guard let close = storage.scan(in: (i + 1)..<end,
+                                               targets: [FC.doubleQuote], escape: FC.backSlash) else {
                     emit(i..<end, .string)
                     return .inString
                 }
-
+                emit(i..<(close.index + 1), keyRoleForString(endingQuoteAt: close.index))
+                i = close.index + 1
                 continue
             }
 
-            // ---- number
-            if b.isAsciiDigit || (b == FC.minus && (i + 1) < end && bytes[i + 1].isAsciiDigit) {
-                let start = i
-                var j = i + 1
-                while j < end {
-                    let bj = bytes[j]
-                    if !isNumberPart(bj) { break }
-                    j += 1
-                }
-                emit(start..<j, .number)
-                i = j
+            // 数値
+            if b?.isAsciiDigit == true || (b == FC.minus && i + 1 < end &&
+                                          storage.ascii(at: i + 1)?.isAsciiDigit == true) {
+                let numberEnd = storage.skip(in: (i + 1)..<end, allowed: _numberBytes,
+                                             includeNonASCII: false, direction: .forward)?.upperBound ?? (i + 1)
+                emit(i..<numberEnd, .number)
+                i = numberEnd
                 continue
             }
 
-            // ---- keyword (true/false/null)
-            if b.isIdentStartAZ_ {
-                let start = i
-                var j = i + 1
-                while j < end {
-                    let bj = bytes[j]
-                    if !bj.isIdentPartAZ09_ { break }
-                    j += 1
+            // 識別子は非ASCIIも含めて一続きに扱う。照合はUTF-8実体を用いる。
+            if b?.isIdentStartAZ_ == true || b == nil {
+                let token = storage.skip(in: i..<end, allowed: _identifierBytes,
+                                         includeNonASCII: true, direction: .forward) ?? (i..<i)
+                if !token.isEmpty {
+                    if let candidates = _keywordTexts[token.count],
+                       candidates.contains(where: { storage.compare(token, with: $0) == 0 }) {
+                        emit(token, .keyword)
+                    }
+                    i = token.upperBound
+                    continue
                 }
-                if isKeywordToken(start, j) {
-                    emit(start..<j, .keyword)
-                }
-                i = j
-                continue
-            }
-
-            // skip
-            if isSpaceOrTab(b) {
-                i += 1
-                continue
             }
 
             i += 1
-        }
-
-        if inString {
-            // 未閉鎖（編集途中など）：行末まで string 扱い
-            emit(stringStart..<end, .string)
-            return .inString
         }
 
         return .neutral
@@ -624,9 +440,7 @@ final class KSyntaxParserJson: KSyntaxParser {
     // MARK: - Context helpers
 
     private func findNearestKeyForValue(before index: Int) -> (keyRange: Range<Int>, containerStart: Int)? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return nil }
 
         let startPos = max(0, min(index, n - 1))
@@ -642,10 +456,14 @@ final class KSyntaxParserJson: KSyntaxParser {
         var i = startPos
 
         while i >= 0 && scanned < _maxBackCharsForContext {
-            let b = bytes[i]
+            guard let b = storage.ascii(at: i) else {
+                i -= 1
+                scanned += 1
+                continue
+            }
 
             if b == FC.doubleQuote {
-                if !isEscapedQuote(at: i, bytes: bytes) {
+                if !isEscapedQuote(at: i) {
                     inString.toggle()
                 }
                 i -= 1
@@ -671,16 +489,11 @@ final class KSyntaxParserJson: KSyntaxParser {
             case FC.colon:
                 if braceNeed == 0 && bracketNeed == 0 {
                     // key は直前の "..." を想定（空白/改行は許容）
-                    var p = i - 1
-                    while p >= 0 {
-                        let bp = bytes[p]
-                        if bp == FC.space || bp == FC.tab || bp == FC.lf || bp == FC.cr { p -= 1; continue }
-                        break
-                    }
+                    let p = skipWhitespaceBackward(before: i) - 1
 
-                    if p >= 0, bytes[p] == FC.doubleQuote, !isEscapedQuote(at: p, bytes: bytes) {
+                    if p >= 0, storage.ascii(at: p) == FC.doubleQuote, !isEscapedQuote(at: p) {
                         let endQuote = p
-                        if let startQuote = findMatchingQuoteStart(endingAt: endQuote, bytes: bytes) {
+                        if let startQuote = findMatchingQuoteStart(endingAt: endQuote) {
                             let keyRange = (startQuote + 1)..<endQuote
                             if let objStart = findEnclosingContainerStart(before: startQuote, preferred: .object)?.index {
                                 return (keyRange: keyRange, containerStart: objStart)
@@ -703,125 +516,56 @@ final class KSyntaxParserJson: KSyntaxParser {
     private func findParentKeyRange(forContainerStart containerStart: Int?) -> Range<Int>? {
         guard let containerStart, containerStart >= 0 else { return nil }
 
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return nil }
 
-        var p = containerStart - 1
-        if p < 0 { return nil }
-
         // "parent" : { ... }
-        while p >= 0 {
-            let b = bytes[p]
-            if b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr { p -= 1; continue }
-            break
-        }
-        if p < 0 || bytes[p] != FC.colon { return nil }
+        var p = skipWhitespaceBackward(before: containerStart) - 1
+        if p < 0 || storage.ascii(at: p) != FC.colon { return nil }
 
-        p -= 1
-        while p >= 0 {
-            let b = bytes[p]
-            if b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr { p -= 1; continue }
-            break
-        }
-        if p < 0 || bytes[p] != FC.doubleQuote { return nil }
-        if isEscapedQuote(at: p, bytes: bytes) { return nil }
+        p = skipWhitespaceBackward(before: p) - 1
+        if p < 0 || storage.ascii(at: p) != FC.doubleQuote { return nil }
+        if isEscapedQuote(at: p) { return nil }
 
         let endQuote = p
-        guard let startQuote = findMatchingQuoteStart(endingAt: endQuote, bytes: bytes) else { return nil }
+        guard let startQuote = findMatchingQuoteStart(endingAt: endQuote) else { return nil }
         return (startQuote + 1)..<endQuote
     }
 
     private func isKeyString(endingQuoteAt endQuote: Int) -> Bool {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if endQuote < 0 || endQuote >= n { return false }
 
-        var p = endQuote + 1
-        let limit = min(n, p + 256)
-
-        while p < limit {
-            let b = bytes[p]
-            if b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr {
-                p += 1
-                continue
-            }
-            return b == FC.colon
-        }
-        return false
+        let limit = min(n, endQuote + 1 + 256)
+        let p = skipWhitespaceForward(from: endQuote + 1, to: limit)
+        return p < limit && storage.ascii(at: p) == FC.colon
     }
 
     private func findStringBounds(containing index: Int) -> (startQuote: Int, endQuote: Int)? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
-        if n == 0 { return nil }
-        if index < 0 || index >= n { return nil }
+        let n = storage.count
+        guard index >= 0, index < n, isInString(at: index) else { return nil }
 
-        // まず「今が文字列内か」を line-state で判定
-        if !isInString(at: index) { return nil }
-
-        // startQuote
-        var scanned = 0
-        var i = index
-        while i >= 0 && scanned < _maxScanCharsForStringBounds {
-            if bytes[i] == FC.doubleQuote, !isEscapedQuote(at: i, bytes: bytes) {
-                break
-            }
-            i -= 1
-            scanned += 1
-        }
-        if i < 0 || bytes[i] != FC.doubleQuote { return nil }
-        let startQuote = i
-
-        // endQuote
-        var j = index
-        scanned = 0
-        var isEscaped = false
-
-        // 文字列内部から開始なので、開始直後に quote が来るケースにも対応
-        while j < n && scanned < _maxScanCharsForStringBounds {
-            let b = bytes[j]
-
-            if j == startQuote {
-                // 開始 quote 自身は飛ばす
-                j += 1
-                scanned += 1
-                continue
-            }
-
-            if isEscaped {
-                isEscaped = false
-                j += 1
-                scanned += 1
-                continue
-            }
-
-            if b == FC.backSlash {
-                isEscaped = true
-                j += 1
-                scanned += 1
-                continue
-            }
-
-            if b == FC.doubleQuote {
-                // end
-                return (startQuote: startQuote, endQuote: j)
-            }
-
-            j += 1
-            scanned += 1
+        let lower = max(0, index - _maxScanCharsForStringBounds + 1)
+        let startQuote: Int
+        if let quote = findUnescapedQuote(in: lower..<(index + 1)) {
+            startQuote = quote
+        } else if lower > 0, storage.ascii(at: lower - 1) == FC.doubleQuote {
+            // 従来の探索上限位置での引用符判定を維持する。
+            startQuote = lower - 1
+        } else {
+            return nil
         }
 
-        return nil
+        let start = index == startQuote ? index + 1 : index
+        let end = min(n, index + _maxScanCharsForStringBounds)
+        guard let close = storage.scan(in: start..<end, targets: [FC.doubleQuote],
+                                       escape: FC.backSlash) else { return nil }
+
+        return (startQuote: startQuote, endQuote: close.index)
     }
 
     private func findEnclosingContainerStart(before index: Int, preferred: KContainerKind?) -> (kind: KContainerKind, index: Int)? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return nil }
 
         let startPos = max(0, min(index, n - 1))
@@ -834,10 +578,14 @@ final class KSyntaxParserJson: KSyntaxParser {
         var i = startPos
 
         while i >= 0 && scanned < _maxBackCharsForContext {
-            let b = bytes[i]
+            guard let b = storage.ascii(at: i) else {
+                i -= 1
+                scanned += 1
+                continue
+            }
 
             if b == FC.doubleQuote {
-                if !isEscapedQuote(at: i, bytes: bytes) {
+                if !isEscapedQuote(at: i) {
                     inString.toggle()
                 }
                 i -= 1
@@ -885,9 +633,7 @@ final class KSyntaxParserJson: KSyntaxParser {
     }
 
     private func isInString(at index: Int) -> Bool {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return false }
         if index < 0 || index >= n { return false }
 
@@ -907,149 +653,86 @@ final class KSyntaxParserJson: KSyntaxParser {
         let lr = storage.lineRange(atLineIndex: line)
         if lr.isEmpty { return startState == .inString }
 
-        var inString = (startState == .inString)
-        var isEscaped = false
-
-        var i = lr.lowerBound
         let end = min(lr.upperBound, index + 1)
-
-        while i < end {
-            let b = bytes[i]
-
-            if inString {
-                if isEscaped {
-                    isEscaped = false
-                    i += 1
-                    continue
-                }
-                if b == FC.backSlash {
-                    isEscaped = true
-                    i += 1
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    inString = false
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            }
-
-            if b == FC.doubleQuote {
-                inString = true
-                isEscaped = false
-                i += 1
-                continue
-            }
-
-            i += 1
-        }
-
-        return inString
+        return scanOneLine(lineRange: lr.lowerBound..<end, startState: startState) == .inString
     }
 
     // MARK: - Low-level helpers
 
-    @inline(__always)
-    private func isEscapedQuote(at quoteIndex: Int, bytes: [UInt8]) -> Bool {
-        if quoteIndex <= 0 { return false }
-
-        var count = 0
-        var i = quoteIndex - 1
-        while i >= 0 {
-            if bytes[i] != FC.backSlash { break }
-            count += 1
-            if i == 0 { break }
-            i -= 1
-        }
-        return (count & 1) == 1
+    private func skipWhitespaceForward(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _whitespace, includeNonASCII: false,
+                     direction: .forward)?.upperBound ?? start
     }
 
-    private func findMatchingQuoteStart(endingAt endQuote: Int, bytes: [UInt8]) -> Int? {
-        if endQuote <= 0 { return nil }
+    private func skipWhitespaceBackward(before end: Int) -> Int {
+        storage.skip(in: 0..<end, allowed: _whitespace, includeNonASCII: false,
+                     direction: .backward)?.lowerBound ?? end
+    }
 
-        var i = endQuote - 1
-        while i >= 0 {
-            if bytes[i] == FC.doubleQuote, !isEscapedQuote(at: i, bytes: bytes) {
-                return i
-            }
-            if i == 0 { break }
-            i -= 1
+    @inline(__always)
+    private func isEscapedQuote(at quoteIndex: Int) -> Bool {
+        if quoteIndex <= 0 { return false }
+        let escapes = storage.skip(in: 0..<quoteIndex, allowed: [FC.backSlash],
+                                   includeNonASCII: false, direction: .backward)
+        return ((escapes?.count ?? 0) & 1) == 1
+    }
+
+    private func findUnescapedQuote(in range: Range<Int>) -> Int? {
+        var end = range.upperBound
+        while let quote = storage.find("\"", in: range.lowerBound..<end, direction: .backward) {
+            if !isEscapedQuote(at: quote.lowerBound) { return quote.lowerBound }
+            end = quote.lowerBound
         }
         return nil
     }
 
-    private func asciiIdentifierRange(bytes: [UInt8], at index: Int) -> Range<Int>? {
-        let n = bytes.count
-        if n == 0 { return nil }
-        if index < 0 || index >= n { return nil }
+    private func findMatchingQuoteStart(endingAt endQuote: Int) -> Int? {
+        if endQuote <= 0 { return nil }
+        return findUnescapedQuote(in: 0..<endQuote)
+    }
 
-        // index または index-1 が識別子に触れているか
-        var p: Int? = nil
+    private func isIdentifierPart(at index: Int) -> Bool {
+        if let b = storage.ascii(at: index) { return b.isIdentPartAZ09_ }
+        return storage.skip(in: index..<(index + 1), allowed: _identifierBytes,
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
 
-        if bytes[index].isIdentPartAZ09_ {
-            p = index
-        } else if index > 0, bytes[index - 1].isIdentPartAZ09_ {
-            p = index - 1
-        }
+    private func isIdentifierStart(at index: Int) -> Bool {
+        if let b = storage.ascii(at: index) { return b.isIdentStartAZ_ }
+        return isIdentifierPart(at: index)
+    }
 
-        guard let pos = p else { return nil }
+    private func asciiIdentifierRange(at index: Int) -> Range<Int>? {
+        let n = storage.count
+        guard index >= 0, index < n else { return nil }
 
-        var left = pos
-        while left > 0 {
-            let b = bytes[left - 1]
-            if !b.isIdentPartAZ09_ { break }
-            left -= 1
-        }
-
-        if !bytes[left].isIdentStartAZ_ { return nil }
-
-        var right = pos + 1
-        while right < n {
-            let b = bytes[right]
-            if !b.isIdentPartAZ09_ { break }
-            right += 1
-        }
-
+        let left = storage.skip(in: 0..<index, allowed: _identifierBytes, includeNonASCII: true,
+                                direction: .backward)?.lowerBound ?? index
+        let right = storage.skip(in: index..<n, allowed: _identifierBytes, includeNonASCII: true,
+                                 direction: .forward)?.upperBound ?? index
+        guard left < right, isIdentifierStart(at: left) else { return nil }
         return left..<right
     }
 
-    private func numberRange(bytes: [UInt8], at index: Int) -> Range<Int>? {
-        let n = bytes.count
-        if n == 0 { return nil }
-        if index < 0 || index >= n { return nil }
+    private func numberRange(at index: Int) -> Range<Int>? {
+        let n = storage.count
+        guard index >= 0, index < n else { return nil }
 
-        @inline(__always)
-        func isNumberPart(_ b: UInt8) -> Bool {
-            b.isAsciiDigit || b == FC.period || b == FC.minus || b == FC.plus || b == 0x65 || b == 0x45 // e/E
+        func startsNumber(_ b: UInt8?) -> Bool {
+            b?.isAsciiDigit == true || b == FC.minus || b == FC.period
         }
 
-        let b0 = bytes[index]
-        if !(b0.isAsciiDigit || b0 == FC.minus || b0 == FC.period) {
-            if index > 0 {
-                let b1 = bytes[index - 1]
-                if !(b1.isAsciiDigit || b1 == FC.minus || b1 == FC.period) { return nil }
-            } else {
-                return nil
-            }
+        if !startsNumber(storage.ascii(at: index)) {
+            guard index > 0, startsNumber(storage.ascii(at: index - 1)) else { return nil }
         }
 
-        var left = index
-        while left > 0, isNumberPart(bytes[left - 1]) { left -= 1 }
+        let left = storage.skip(in: 0..<index, allowed: _numberBytes, includeNonASCII: false,
+                                direction: .backward)?.lowerBound ?? index
+        let right = storage.skip(in: (index + 1)..<n, allowed: _numberBytes, includeNonASCII: false,
+                                 direction: .forward)?.upperBound ?? (index + 1)
 
-        var right = index + 1
-        while right < n, isNumberPart(bytes[right]) { right += 1 }
-
-        // 少なくとも数字を含む
-        var hasDigit = false
-        var i = left
-        while i < right {
-            if bytes[i].isAsciiDigit { hasDigit = true; break }
-            i += 1
-        }
-        if !hasDigit { return nil }
-
+        // 従来通り、少なくとも数字を含むこと。
+        guard storage.scan(in: left..<right, targets: _digits, escape: nil) != nil else { return nil }
         return left..<right
     }
 }
