@@ -399,7 +399,8 @@ final class KTextStorage: KTextStorageProtocol {
         
         // undo registering.
         _undoManager.register(
-            range: range,
+            oldRange: range,
+            newRange: range.lowerBound..<(range.lowerBound + newCharacters.count),
             oldString: String(oldCharacters),
             newString: String(newCharacters)
         )

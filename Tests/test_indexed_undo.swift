@@ -1,0 +1,162 @@
+// Stage 4a：libkindstringの実編集範囲を利用した実KUndoManagerの試験。
+// AppKitの描画・ストレージ通知を除いた、KIndexedStringを保持する試験用ストレージ。
+import Foundation
+
+final class KTextStorage {
+    private let _indexed: KIndexedString
+    private let _blobDirectory: URL
+    lazy var undoManager = KUndoManager(with: self, blobDirectory: _blobDirectory)
+    private(set) var lastEdit: KIndexedString.EditResult?
+
+    init(_ source: String, directory: URL) throws {
+        _indexed = try KIndexedString(source)
+        _blobDirectory = directory
+    }
+
+    var count: Int { _indexed.count }
+
+    func string(in range: Range<Int>) throws -> String {
+        try _indexed.string(in: range)
+    }
+
+    func string() throws -> String {
+        try _indexed.string()
+    }
+
+    @discardableResult
+    func replaceString(in range: Range<Int>, with replacement: String) -> Bool {
+        do {
+            let edit = try _indexed.replace(in: range, with: replacement)
+            let actualNewString = try _indexed.string(in: edit.newRange)
+            undoManager.register(oldRange: edit.oldRange, newRange: edit.newRange,
+                                 oldString: edit.oldString, newString: actualNewString)
+            lastEdit = edit
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+@main
+struct KIndexedUndoTests {
+    static func check(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = #line) {
+        precondition(condition(), "\(message) (line \(line))")
+    }
+
+    static func verify(_ source: String, range: Range<Int>, with replacement: String,
+                       directory: URL, expectedOld: Range<Int>? = nil,
+                       expectedNew: Range<Int>? = nil) throws -> Int {
+        let storage = try KTextStorage(source, directory: directory)
+        let oldCount = storage.count
+        let prefix = try storage.string(in: 0..<range.lowerBound)
+        let suffix = try storage.string(in: range.upperBound..<oldCount)
+        let expected = prefix + replacement + suffix
+        let fresh = try KIndexedString(expected)
+        let context = "\(String(reflecting: source)) at \(range), replacement \(String(reflecting: replacement))"
+
+        check(storage.replaceString(in: range, with: replacement), "Edit failed: " + context)
+        guard let edit = storage.lastEdit else { fatalError("Missing edit ranges") }
+        if let expectedOld { check(edit.oldRange == expectedOld, "Actual old range: " + context) }
+        if let expectedNew { check(edit.newRange == expectedNew, "Actual new range: " + context) }
+
+        let edited = try storage.string()
+        check(Array(edited.utf8) == Array(expected.utf8), "Edited bytes: " + context)
+        check(storage.count == fresh.count, "Grapheme count: " + context)
+        check(edit.oldRange.lowerBound == edit.newRange.lowerBound &&
+              oldCount - edit.oldRange.count + edit.newRange.count == storage.count,
+              "Actual range delta: " + context)
+
+        storage.undoManager.flushGrouping()
+        check(storage.undoManager.undo(), "Undo failed: " + context)
+        let undone = try storage.string()
+        check(Array(undone.utf8) == Array(source.utf8) && storage.count == oldCount,
+              "Undo did not restore exact document: " + context)
+        check(!storage.undoManager.canUndo() && storage.undoManager.canRedo(), "Undo history: " + context)
+
+        check(storage.undoManager.redo(), "Redo failed: " + context)
+        let redone = try storage.string()
+        check(Array(redone.utf8) == Array(expected.utf8) && storage.count == fresh.count,
+              "Redo did not restore exact document: " + context)
+        check(storage.undoManager.canUndo() && !storage.undoManager.canRedo(), "Redo history: " + context)
+
+        storage.undoManager.resetUndoHistory()
+        return 10 + (expectedOld == nil ? 0 : 1) + (expectedNew == nil ? 0 : 1)
+    }
+
+    static func sequence(directory: URL) throws -> Int {
+        let base = "abc 日本 👩💻\rX\n"
+        let storage = try KTextStorage(base, directory: directory)
+        // 同一または複数グループになっても、すべてのUndo/Redoで文書が復元されること。
+        let edits = [(1..<1, "\u{301}"), (0..<1, "日"), (0..<0, "START "),
+                     (2..<4, ""), (1..<2, "👩🏽‍💻"), (0..<2, "\u{0}")]
+        for (range, replacement) in edits {
+            check(storage.replaceString(in: range, with: replacement), "Sequence edit")
+        }
+        let finalText = try storage.string()
+        let finalCount = storage.count
+        storage.undoManager.flushGrouping()
+
+        var undoneGroups = 0
+        while storage.undoManager.canUndo() {
+            check(undoneGroups < edits.count, "Undo loop")
+            check(storage.undoManager.undo(), "Sequence undo")
+            undoneGroups += 1
+        }
+        let undone = try storage.string()
+        check(Array(undone.utf8) == Array(base.utf8), "Undo all")
+        var redoneGroups = 0
+        while storage.undoManager.canRedo() {
+            check(redoneGroups < edits.count, "Redo loop")
+            check(storage.undoManager.redo(), "Sequence redo")
+            redoneGroups += 1
+        }
+        let redone = try storage.string()
+        check(Array(redone.utf8) == Array(finalText.utf8) && storage.count == finalCount, "Redo all")
+        check(undoneGroups == redoneGroups, "Group count")
+        storage.undoManager.resetUndoHistory()
+        return edits.count + undoneGroups * 2 + redoneGroups * 2 + 3
+    }
+
+    static func main() throws {
+        // 実アプリのUndoキャッシュは絶対に使用しない。
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GanpiStage4a-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var checks = 0
+
+        // 入力範囲と実際の変更範囲が異なる代表例。
+        checks += try verify("ab", range: 1..<1, with: "\u{301}", directory: directory,
+                             expectedOld: 0..<1, expectedNew: 0..<1)
+        checks += try verify("\rX\n", range: 1..<2, with: "", directory: directory,
+                             expectedOld: 0..<3, expectedNew: 0..<1)
+        checks += try verify("👩💻", range: 1..<1, with: "\u{200D}", directory: directory,
+                             expectedOld: 0..<2, expectedNew: 0..<1)
+        checks += try verify("👩🏽‍💻", range: 0..<1, with: "🇦🇧🇨", directory: directory)
+
+        // 個々の書記素の取得にはC側の座標を使う。Swift String.countに依存しない。
+        let alphabet = ["a", "日", "\r", "\n", "\t", "\u{0}", "\u{301}",
+                        "\u{200D}", "👩", "💻", "🇦", "🇧"]
+        let replacements = [""] + alphabet + ["ab", "\r\n", "👩🏽‍💻"]
+        let sources = [""] + alphabet + alphabet.flatMap { a in alphabet.map { a + $0 } }
+        for source in sources {
+            let indexed = try KIndexedString(source)
+            for i in 0...indexed.count {
+                for j in i...indexed.count {
+                    for replacement in replacements {
+                        checks += try verify(source, range: i..<j, with: replacement, directory: directory)
+                    }
+                }
+            }
+        }
+
+        // ファイルオフロード対象の編集も同じ範囲を復元できること。
+        let large = String(repeating: "日本abc", count: 3000)
+        let largeCount = try KIndexedString(large).count
+        checks += try verify(large, range: 0..<largeCount, with: String(repeating: "👩🏽‍💻", count: 2000),
+                             directory: directory)
+        checks += try sequence(directory: directory)
+        print("All Stage 4a indexed undo tests passed. (\(checks) checks)")
+    }
+}

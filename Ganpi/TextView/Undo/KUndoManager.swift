@@ -41,13 +41,14 @@ enum KUndoPayload: CustomStringConvertible {
 
 // 1回の差分編集
 struct KUndoUnit: CustomStringConvertible {
-    let range: Range<Int>          // 編集前のインデックス基準
+    let oldRange: Range<Int>       // 編集前の実際の範囲
+    let newRange: Range<Int>       // 編集後の実際の範囲
     let oldPayload: KUndoPayload
     let newPayload: KUndoPayload
     let timeStamp: CFTimeInterval  // グルーピングのための時刻
 
     var description: String {
-        "KUndoUnit{ range:\(range), old:\(oldPayload), new:\(newPayload), t:\(timeStamp) }"
+        "KUndoUnit{ oldRange:\(oldRange), newRange:\(newRange), old:\(oldPayload), new:\(newPayload), t:\(timeStamp) }"
     }
 }
 
@@ -104,9 +105,8 @@ final class KUndoManager {
 
     // MARK: - 外部API
 
-    /// 編集発生毎に呼ぶ。range は「編集前」のインデックス基準。
-    /// oldString/newString は編集前/後の文字列。
-    func register(range: Range<Int>, oldString: String, newString: String) {
+    /// 編集発生毎に呼ぶ。範囲・文字列は編集前/後それぞれの実際の内容を記録する。
+    func register(oldRange: Range<Int>, newRange: Range<Int>, oldString: String, newString: String) {
         // Undo/Redo実行中は履歴を積まない
         if _isPerformingUndoRedo { return }
 
@@ -126,7 +126,8 @@ final class KUndoManager {
 
         // 直近のグループへ追記 or 新規開始
         let group = currentOrNewGroup(now: now)
-        let unit = KUndoUnit(range: range, oldPayload: oldPayload, newPayload: newPayload, timeStamp: now)
+        let unit = KUndoUnit(oldRange: oldRange, newRange: newRange,
+                             oldPayload: oldPayload, newPayload: newPayload, timeStamp: now)
         group.units.append(unit)
 
         // ペイロード総量の更新（pending中も反映：上限超を早めに検知）
@@ -189,16 +190,11 @@ final class KUndoManager {
 
         let group = _undoStack.removeLast()
 
-        // 取り消しは逆順で適用（rangeは編集前基準）
+        // 取り消しは編集後の実際の範囲を逆順で適用する。
+        // String.countからの再計算は行わない。
         for unit in group.units.reversed() {
-            let newStr = unit.newPayload.resolvedString(using: _blobStore)
             let oldStr = unit.oldPayload.resolvedString(using: _blobStore)
-
-            // KTextStorage の index は Character 単位で管理されている。
-            // そのため、undo 時に「現在そこに入っている new 側の長さ」を求めるには
-            // UTF-8 byteCount ではなく String.count を使う必要がある。
-            let replaced = unit.range.lowerBound ..< (unit.range.lowerBound + newStr.count)
-            _ = storage.replaceString(in: replaced, with: oldStr)
+            _ = storage.replaceString(in: unit.newRange, with: oldStr)
         }
 
         // Redo用に積み替え
@@ -226,7 +222,7 @@ final class KUndoManager {
         // やり直しは記録順で適用
         for unit in group.units {
             let newStr = unit.newPayload.resolvedString(using: _blobStore)
-            _ = storage.replaceString(in: unit.range, with: newStr)
+            _ = storage.replaceString(in: unit.oldRange, with: newStr)
         }
 
         _undoStack.append(group)
@@ -287,7 +283,8 @@ final class KUndoManager {
                     if let ref = _blobStore.writeString(s) {
                         let newPayload = KUndoPayload.blob(ref)
                         deltaReduced += (s.utf8.count - newPayload.byteCount) // 実質は同程度だが、String常駐分を削減
-                        latest.units[i] = KUndoUnit(range: u.range, oldPayload: newPayload, newPayload: u.newPayload, timeStamp: u.timeStamp)
+                        latest.units[i] = KUndoUnit(oldRange: u.oldRange, newRange: u.newRange,
+                                                    oldPayload: newPayload, newPayload: u.newPayload, timeStamp: u.timeStamp)
                     }
                 }
                 // new
@@ -296,7 +293,8 @@ final class KUndoManager {
                     if let ref = _blobStore.writeString(s) {
                         let newPayload = KUndoPayload.blob(ref)
                         deltaReduced += (s.utf8.count - newPayload.byteCount)
-                        latest.units[i] = KUndoUnit(range: u2.range, oldPayload: u2.oldPayload, newPayload: newPayload, timeStamp: u2.timeStamp)
+                        latest.units[i] = KUndoUnit(oldRange: u2.oldRange, newRange: u2.newRange,
+                                                    oldPayload: u2.oldPayload, newPayload: newPayload, timeStamp: u2.timeStamp)
                     }
                 }
             }
