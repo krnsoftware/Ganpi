@@ -21,7 +21,7 @@ import AppKit
 /// Design:
 /// - line-oriented, no endState chain
 /// - avoid expensive global regex
-/// - prefer skeleton-based scanning
+/// - prefer text storage scanning
 final class KSyntaxParserLog: KSyntaxParser {
 
     // MARK: - Tokens
@@ -43,6 +43,12 @@ final class KSyntaxParserLog: KSyntaxParser {
     private let _tokenDpt:     [UInt8] = Array("dpt".utf8)
     private let _tokenProto:   [UInt8] = Array("proto".utf8)
     private let _tokenAction:  [UInt8] = Array("action".utf8)
+
+    private let _spaces: [UInt8] = [FC.space, FC.tab]
+    private let _digits: [UInt8] = Array("0123456789".utf8)
+    private let _addressBytes: [UInt8] = Array("0123456789.".utf8)
+    private let _wordBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:=".utf8)
+    private let _keyBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.".utf8)
 
     // MARK: - Init
 
@@ -139,9 +145,6 @@ final class KSyntaxParserLog: KSyntaxParser {
     override func attributes(in range: Range<Int>, tabWidth: Int) -> [KAttributedSpan] {
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
         let lineRange = storage.lineRange(contains: range)
         if lineRange.isEmpty { return [] }
 
@@ -162,11 +165,11 @@ final class KSyntaxParserLog: KSyntaxParser {
             let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
-            let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+            let head = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
             if head >= lr.upperBound { continue }
 
             // comment line (#...)
-            if bytes[head] == FC.numeric {
+            if storage.ascii(at: head) == FC.numeric {
                 emit(lr, .comment)
                 continue
             }
@@ -199,13 +202,11 @@ final class KSyntaxParserLog: KSyntaxParser {
             }
 
             // token scan
-
-            // token scan
             let tokens = scanTokens(in: head..<lr.upperBound, stringRanges: stringRanges)
 
             // severity tokens
             for tr in tokens {
-                if isSeverityToken(bytes: bytes, range: tr) {
+                if isSeverityToken(range: tr) {
                     emit(tr, .keyword)
                 }
             }
@@ -213,9 +214,9 @@ final class KSyntaxParserLog: KSyntaxParser {
             // port numbers: "port 55234" / "dport 443" style (non key=value)
             for i in 0..<(max(0, tokens.count - 1)) {
                 let t0 = tokens[i]
-                if isPortKeyToken(bytes: bytes, range: t0) {
+                if isPortKeyToken(range: t0) {
                     let t1 = tokens[i + 1]
-                    if isPortNumberToken(bytes: bytes, range: t1) {
+                    if isPortNumberToken(range: t1) {
                         emit(t1, .number)
                     }
                 }
@@ -231,7 +232,7 @@ final class KSyntaxParserLog: KSyntaxParser {
 
             // common keys (for logs like "src 1.2.3.4")
             for tr in tokens {
-                if isCommonKeyToken(bytes: bytes, range: tr) {
+                if isCommonKeyToken(range: tr) {
                     emit(tr, .keyword)
                 }
             }
@@ -244,46 +245,18 @@ final class KSyntaxParserLog: KSyntaxParser {
     // MARK: - wordRange / context / outline
 
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
-        if n == 0 { return nil }
-        if index < 0 || index > n { return nil }
+        let n = storage.count
+        guard index >= 0, index <= n else { return nil }
 
-        @inline(__always)
-        func isWordByte(_ b: UInt8) -> Bool {
-            if b.isAsciiAlpha || b.isAsciiDigit { return true }
-            if b == FC.underscore { return true }
-            if b == FC.minus { return true }
-            if b == FC.period { return true }
-            if b == FC.slash { return true }
-            if b == FC.colon { return true }
-            if b == FC.equals { return true }
-            return false
-        }
-
-        var p: Int? = nil
-        if index < n, isWordByte(bytes[index]) {
-            p = index
-        } else if index > 0, isWordByte(bytes[index - 1]) {
-            p = index - 1
-        }
-        guard let pos = p else { return nil }
-
-        var start = pos
-        while start > 0, isWordByte(bytes[start - 1]) { start -= 1 }
-
-        var end = pos + 1
-        while end < n, isWordByte(bytes[end]) { end += 1 }
-
-        if start >= end { return nil }
-        return start..<end
+        let start = storage.skip(in: 0..<index, allowed: _wordBytes, includeNonASCII: true,
+                                 direction: .backward)?.lowerBound ?? index
+        let end = storage.skip(in: index..<n, allowed: _wordBytes, includeNonASCII: true,
+                               direction: .forward)?.upperBound ?? index
+        return start < end ? start..<end : nil
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
@@ -298,28 +271,28 @@ final class KSyntaxParserLog: KSyntaxParser {
         let innerStr = trimmed(lr)
         let inner: String? = innerStr.isEmpty ? nil : innerStr
 
-        let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+        let head = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
         if head >= lr.upperBound { return (nil, inner) }
 
         // skip optional PRI (<134>)
         var p = head
-        if bytes[p] == FC.lt {
+        if storage.ascii(at: p) == FC.lt {
             if let gt = findByte(FC.gt, in: (p + 1)..<lr.upperBound) {
                 p = gt + 1
-                p = skeleton.skipSpaces(from: p, to: lr.upperBound)
+                p = skipSpaces(from: p, to: lr.upperBound)
             }
         }
 
         // skip timestamp token if found
         if let ts = findTimestampRange(in: p..<lr.upperBound) {
             p = ts.upperBound
-            p = skeleton.skipSpaces(from: p, to: lr.upperBound)
+            p = skipSpaces(from: p, to: lr.upperBound)
         } else {
             // syslog month format: consume first 3 tokens (Mon dd hh:mm:ss)
             let toks = scanTokens(in: p..<lr.upperBound, stringRanges: [])
-            if toks.count >= 3, isMonthToken(bytes: bytes, range: toks[0]) {
+            if toks.count >= 3, isMonthToken(range: toks[0]) {
                 p = toks[2].upperBound
-                p = skeleton.skipSpaces(from: p, to: lr.upperBound)
+                p = skipSpaces(from: p, to: lr.upperBound)
             }
         }
 
@@ -345,16 +318,14 @@ final class KSyntaxParserLog: KSyntaxParser {
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
         let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
 
         let startLine: Int
         let endLine: Int
         if let r = range {
-            let a = max(0, min(r.lowerBound, bytes.count))
-            let b = max(0, min(max(r.upperBound - 1, r.lowerBound), bytes.count))
+            let a = max(0, min(r.lowerBound, storage.count))
+            let b = max(0, min(max(r.upperBound - 1, r.lowerBound), storage.count))
             startLine = storage.lineIndex(at: a)
             endLine = storage.lineIndex(at: b)
         } else {
@@ -369,16 +340,16 @@ final class KSyntaxParserLog: KSyntaxParser {
             let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
-            let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+            let head = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
             if head >= lr.upperBound { continue }
-            if bytes[head] == FC.numeric { continue }
+            if storage.ascii(at: head) == FC.numeric { continue }
 
             let tokens = scanTokens(in: head..<lr.upperBound, stringRanges: [])
             if tokens.isEmpty { continue }
 
             var rank: Int? = nil
             for tr in tokens {
-                if let r = severityRank(bytes: bytes, range: tr) {
+                if let r = severityRank(range: tr) {
                     rank = max(rank ?? 0, r)
                 }
             }
@@ -397,166 +368,71 @@ final class KSyntaxParserLog: KSyntaxParser {
 
     // MARK: - Helpers
 
+    private func skipSpaces(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _spaces, includeNonASCII: false,
+                     direction: .forward)?.upperBound ?? start
+    }
+
+    private func tokenEnd(from start: Int, to end: Int) -> Int {
+        storage.scan(in: start..<end, targets: _spaces, escape: nil)?.index ?? end
+    }
+
     private func trimmedLineRange(_ lr: Range<Int>) -> Range<Int> {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
-        var start = lr.lowerBound
-        var end = lr.upperBound
-
-        start = skeleton.skipSpaces(from: start, to: end)
-        while end > start {
-            let b = bytes[end - 1]
-            if b == FC.space || b == FC.tab {
-                end -= 1
-                continue
-            }
-            break
-        }
-
-        if start >= end { return lr.lowerBound..<lr.lowerBound }
-        return start..<end
+        let start = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+        let end = storage.skip(in: start..<lr.upperBound, allowed: _spaces,
+                               includeNonASCII: false, direction: .backward)?.lowerBound ?? lr.upperBound
+        return start < end ? start..<end : lr.lowerBound..<lr.lowerBound
     }
 
     private func findQuotedStrings(in range: Range<Int>) -> [Range<Int>] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
         var res: [Range<Int>] = []
         res.reserveCapacity(4)
 
         var i = range.lowerBound
-        var inDouble = false
-        var inSingle = false
-        var start = 0
-
-        while i < range.upperBound {
-            let b = bytes[i]
-
-            if inDouble {
-                if b == FC.backSlash {
-                    i += 2
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    res.append(start..<(i + 1))
-                    inDouble = false
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            }
-
-            if inSingle {
-                if b == FC.backSlash {
-                    i += 2
-                    continue
-                }
-                if b == FC.singleQuote {
-                    res.append(start..<(i + 1))
-                    inSingle = false
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            }
-
-            if b == FC.doubleQuote {
-                inDouble = true
-                start = i
-                i += 1
-                continue
-            }
-
-            if b == FC.singleQuote {
-                inSingle = true
-                start = i
-                i += 1
-                continue
-            }
-
-            i += 1
+        // 開始引用符の前ではエスケープを解釈しない（従来と同じ）。
+        while let open = storage.scan(in: i..<range.upperBound, targets: [FC.doubleQuote, FC.singleQuote], escape: nil) {
+            guard let close = storage.scan(in: (open.index + 1)..<range.upperBound,
+                                           targets: [open.ascii], escape: FC.backSlash) else { break }
+            res.append(open.index..<(close.index + 1))
+            i = close.index + 1
         }
-
         return res
     }
 
     private func scanTokens(in range: Range<Int>, stringRanges: [Range<Int>]) -> [Range<Int>] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
-        @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func isInString(_ pos: Int) -> Bool {
-            for r in stringRanges {
-                if pos >= r.lowerBound && pos < r.upperBound { return true }
-            }
-            return false
-        }
-
         var tokens: [Range<Int>] = []
         tokens.reserveCapacity(16)
 
         var i = range.lowerBound
         while i < range.upperBound {
-            while i < range.upperBound, isSpaceOrTab(bytes[i]) { i += 1 }
+            i = skipSpaces(from: i, to: range.upperBound)
             if i >= range.upperBound { break }
 
-            if isInString(i) {
-                if let sr = stringRanges.first(where: { i >= $0.lowerBound && i < $0.upperBound }) {
-                    i = sr.upperBound
-                    continue
-                }
+            // 文字列の途中から始まるtokenのみを除外する（従来と同じ）。
+            if let sr = stringRanges.first(where: { $0.contains(i) }) {
+                i = sr.upperBound
+                continue
             }
 
-            let start = i
-            while i < range.upperBound {
-                let b = bytes[i]
-                if isSpaceOrTab(b) { break }
-                i += 1
-            }
-            let end = i
-            if start < end { tokens.append(start..<end) }
+            let end = tokenEnd(from: i, to: range.upperBound)
+            if i < end { tokens.append(i..<end) }
+            i = end
         }
-
         return tokens
     }
 
     private func findTimestampRange(in range: Range<Int>) -> Range<Int>? {
         if range.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
         let limit = min(range.lowerBound + 80, range.upperBound)
         let i = range.lowerBound
 
-        @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        // 先頭から次の空白までを token として切る
+        // 先頭から次の空白までをtokenとして切る。
         @inline(__always)
         func consumeToken(from start: Int) -> Range<Int>? {
-            if start >= range.upperBound { return nil }
-            var j = start
-            while j < range.upperBound {
-                let b = bytes[j]
-                if isSpaceOrTab(b) { break }
-                j += 1
-            }
-            if start >= j { return nil }
-            return start..<j
-        }
-
-        @inline(__always)
-        func skipSpaces(_ p: Int) -> Int {
-            skeleton.skipSpaces(from: p, to: range.upperBound)
+            guard start < range.upperBound else { return nil }
+            let end = tokenEnd(from: start, to: range.upperBound)
+            return start < end ? start..<end : nil
         }
 
         @inline(__always)
@@ -566,18 +442,17 @@ final class KSyntaxParserLog: KSyntaxParser {
             let p = r.lowerBound
             if p + 9 >= r.upperBound { return false }
 
-            if !bytes[p].isAsciiDigit || !bytes[p + 1].isAsciiDigit || !bytes[p + 2].isAsciiDigit || !bytes[p + 3].isAsciiDigit {
-                return false
-            }
-            let sep = bytes[p + 4]
+            if storage.skip(in: p..<(p + 4), allowed: _digits, includeNonASCII: false,
+                            direction: .forward)?.upperBound != p + 4 { return false }
+            let sep = storage.ascii(at: p + 4)
             if sep != FC.minus && sep != FC.slash { return false }
 
             // MM
-            if !bytes[p + 5].isAsciiDigit || !bytes[p + 6].isAsciiDigit { return false }
+            if storage.ascii(at: p + 5)?.isAsciiDigit != true || storage.ascii(at: p + 6)?.isAsciiDigit != true { return false }
             // sep
-            if bytes[p + 7] != sep { return false }
+            if storage.ascii(at: p + 7) != sep { return false }
             // DD
-            if !bytes[p + 8].isAsciiDigit || !bytes[p + 9].isAsciiDigit { return false }
+            if storage.ascii(at: p + 8)?.isAsciiDigit != true || storage.ascii(at: p + 9)?.isAsciiDigit != true { return false }
 
             return true
         }
@@ -589,18 +464,18 @@ final class KSyntaxParserLog: KSyntaxParser {
             if r.count < 8 { return false }
             if p + 7 >= r.upperBound { return false }
 
-            if !bytes[p].isAsciiDigit || !bytes[p + 1].isAsciiDigit { return false }
-            if bytes[p + 2] != FC.colon { return false }
-            if !bytes[p + 3].isAsciiDigit || !bytes[p + 4].isAsciiDigit { return false }
-            if bytes[p + 5] != FC.colon { return false }
-            if !bytes[p + 6].isAsciiDigit || !bytes[p + 7].isAsciiDigit { return false }
+            if storage.ascii(at: p)?.isAsciiDigit != true || storage.ascii(at: p + 1)?.isAsciiDigit != true { return false }
+            if storage.ascii(at: p + 2) != FC.colon { return false }
+            if storage.ascii(at: p + 3)?.isAsciiDigit != true || storage.ascii(at: p + 4)?.isAsciiDigit != true { return false }
+            if storage.ascii(at: p + 5) != FC.colon { return false }
+            if storage.ascii(at: p + 6)?.isAsciiDigit != true || storage.ascii(at: p + 7)?.isAsciiDigit != true { return false }
 
             // optional ".mmm"
             if p + 8 < r.upperBound {
-                if bytes[p + 8] == FC.period {
+                if storage.ascii(at: p + 8) == FC.period {
                     // . + at least 1 digit
                     if p + 9 >= r.upperBound { return false }
-                    if !bytes[p + 9].isAsciiDigit { return false }
+                    if storage.ascii(at: p + 9)?.isAsciiDigit != true { return false }
                 }
             }
             return true
@@ -609,7 +484,7 @@ final class KSyntaxParserLog: KSyntaxParser {
         @inline(__always)
         func mergeDateAndTimeIfPossible(_ dateToken: Range<Int>) -> Range<Int> {
             var p = dateToken.upperBound
-            p = skipSpaces(p)
+            p = skipSpaces(from: p, to: range.upperBound)
             if let timeToken = consumeToken(from: p) {
                 if looksLikeTimeToken(timeToken) {
                     return dateToken.lowerBound..<timeToken.upperBound
@@ -619,17 +494,17 @@ final class KSyntaxParserLog: KSyntaxParser {
         }
 
         // PRI + ISO: <134>2026-03-08...
-        if bytes[i] == FC.lt {
+        if storage.ascii(at: i) == FC.lt {
             if let gt = findByte(FC.gt, in: (i + 1)..<min(limit, range.upperBound)) {
                 var p = gt + 1
-                p = skipSpaces(p)
+                p = skipSpaces(from: p, to: range.upperBound)
                 if let t0 = consumeToken(from: p) {
                     if looksLikeIsoDateToken(t0) {
                         return mergeDateAndTimeIfPossible(t0)
                     }
                     // <PRI>2026-03-08T10:... のように空白無しでも token 全体を返す
-                    if bytes[t0.lowerBound].isAsciiDigit, t0.count >= 10 {
-                        let sep = bytes[t0.lowerBound + 4]
+                    if storage.ascii(at: t0.lowerBound)?.isAsciiDigit == true, t0.count >= 10 {
+                        let sep = storage.ascii(at: t0.lowerBound + 4)
                         if sep == FC.minus || sep == FC.slash {
                             return t0
                         }
@@ -645,8 +520,8 @@ final class KSyntaxParserLog: KSyntaxParser {
             }
 
             // ISO 8601 "YYYY-MM-DDT..." のように空白無し（token全体）
-            if t0.count >= 10, bytes[t0.lowerBound].isAsciiDigit {
-                let sep = bytes[t0.lowerBound + 4]
+            if t0.count >= 10, storage.ascii(at: t0.lowerBound)?.isAsciiDigit == true {
+                let sep = storage.ascii(at: t0.lowerBound + 4)
                 if sep == FC.minus || sep == FC.slash {
                     return t0
                 }
@@ -656,7 +531,7 @@ final class KSyntaxParserLog: KSyntaxParser {
         // syslog month format: "Mar  8 12:34:56"
         if range.upperBound - range.lowerBound >= 15 {
             let month = i..<(i + 3)
-            if isMonthToken(bytes: bytes, range: month) {
+            if isMonthToken(range: month) {
                 let j = min(i + 15, range.upperBound)
                 return i..<j
             }
@@ -665,213 +540,128 @@ final class KSyntaxParserLog: KSyntaxParser {
         return nil
     }
 
-    private func isMonthToken(bytes: [UInt8], range: Range<Int>) -> Bool {
-        if range.count != 3 { return false }
-        guard let s = String(bytes: Array(bytes[range]), encoding: .utf8)?.lowercased() else { return false }
-        return ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"].contains(s)
+    private func isMonthToken(range: Range<Int>) -> Bool {
+        guard range.count == 3 else { return false }
+        let lowered = lowercasedToken(range: range)
+        guard !lowered.isEmpty else { return false }
+        let token = String(decoding: lowered, as: UTF8.self)
+        return ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].contains(token)
     }
 
     private func findCiscoPercentMessage(in range: Range<Int>, stringRanges: [Range<Int>]) -> [Range<Int>] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
-        @inline(__always)
-        func isInString(_ pos: Int) -> Bool {
-            for r in stringRanges {
-                if pos >= r.lowerBound && pos < r.upperBound { return true }
-            }
-            return false
-        }
-
         var res: [Range<Int>] = []
         res.reserveCapacity(1)
 
         var i = range.lowerBound
-        while i < range.upperBound {
-            if isInString(i) { i += 1; continue }
-
-            if bytes[i] == FC.percent {
-                var j = i + 1
-                var sawDashDigitDash = false
-                var lastDash: Int? = nil
-
-                while j < range.upperBound {
-                    let b = bytes[j]
-                    if b == FC.colon {
-                        if sawDashDigitDash {
-                            res.append(i..<(j + 1))
-                        }
-                        break
-                    }
-                    if b == FC.space || b == FC.tab { break }
-
-                    if b == FC.minus {
-                        if let ld = lastDash {
-                            if j - ld == 2 {
-                                let d = bytes[ld + 1]
-                                if d.isAsciiDigit { sawDashDigitDash = true }
-                            }
-                        }
-                        lastDash = j
-                    }
-                    j += 1
-                }
-
-                i = j
+        while let percent = storage.scan(in: i..<range.upperBound, targets: [FC.percent], escape: nil) {
+            i = percent.index
+            if let sr = stringRanges.first(where: { $0.contains(i) }) {
+                i = sr.upperBound
                 continue
             }
 
-            i += 1
-        }
+            var j = i + 1
+            var sawDashDigitDash = false
+            var lastDash: Int? = nil
+            while j < range.upperBound {
+                guard let hit = storage.scan(in: j..<range.upperBound,
+                                             targets: [FC.colon, FC.space, FC.tab, FC.minus], escape: nil) else {
+                    j = range.upperBound
+                    break
+                }
+                j = hit.index
+                if hit.ascii == FC.colon {
+                    if sawDashDigitDash { res.append(i..<(j + 1)) }
+                    break
+                }
+                if hit.ascii == FC.space || hit.ascii == FC.tab { break }
 
+                if let ld = lastDash, j - ld == 2,
+                   storage.ascii(at: ld + 1)?.isAsciiDigit == true {
+                    sawDashDigitDash = true
+                }
+                lastDash = j
+                j += 1
+            }
+            i = j
+        }
         return res
     }
 
     private func findKeyValuePairs(in range: Range<Int>, stringRanges: [Range<Int>]) -> [(Range<Int>, Range<Int>?)] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
-        @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func isInString(_ pos: Int) -> Bool {
-            for r in stringRanges {
-                if pos >= r.lowerBound && pos < r.upperBound { return true }
-            }
-            return false
-        }
-
-        @inline(__always)
-        func isKeyByte(_ b: UInt8) -> Bool {
-            if b.isAsciiAlpha || b.isAsciiDigit { return true }
-            if b == FC.underscore { return true }
-            if b == FC.minus { return true }
-            if b == FC.period { return true }
-            return false
-        }
-
         var res: [(Range<Int>, Range<Int>?)] = []
         res.reserveCapacity(16)
 
         var i = range.lowerBound
-        while i < range.upperBound {
-            if isInString(i) { i += 1; continue }
-            if bytes[i] != FC.equals { i += 1; continue }
-
-            let kEnd = i
-            var kStart = i
-            while kStart > range.lowerBound {
-                let b = bytes[kStart - 1]
-                if isSpaceOrTab(b) { break }
-                if !isKeyByte(b) { break }
-                kStart -= 1
+        while let equals = storage.scan(in: i..<range.upperBound, targets: [FC.equals], escape: nil) {
+            i = equals.index
+            if let sr = stringRanges.first(where: { $0.contains(i) }) {
+                i = sr.upperBound
+                continue
             }
-            if kStart == kEnd { i += 1; continue }
 
-            let keyRange = kStart..<kEnd
+            let keyRange = storage.skip(in: range.lowerBound..<i, allowed: _keyBytes,
+                                        includeNonASCII: true, direction: .backward) ?? (i..<i)
+            if keyRange.isEmpty { i += 1; continue }
 
-            var vStart = i + 1
-            while vStart < range.upperBound, isSpaceOrTab(bytes[vStart]) { vStart += 1 }
+            let vStart = skipSpaces(from: i + 1, to: range.upperBound)
             if vStart >= range.upperBound {
                 res.append((keyRange, nil))
                 break
             }
 
-            var vEnd = vStart
-            if bytes[vStart] == FC.doubleQuote || bytes[vStart] == FC.singleQuote {
+            if let quote = storage.ascii(at: vStart), quote == FC.doubleQuote || quote == FC.singleQuote {
                 if let sr = stringRanges.first(where: { $0.lowerBound == vStart }) {
                     res.append((keyRange, sr))
                     i = sr.upperBound
                     continue
                 }
 
-                let quote = bytes[vStart]
-                vEnd += 1
-                while vEnd < range.upperBound {
-                    let b = bytes[vEnd]
-                    if b == FC.backSlash {
-                        vEnd += 2
-                        continue
-                    }
-                    if b == quote {
-                        vEnd += 1
-                        break
-                    }
-                    vEnd += 1
-                }
-                res.append((keyRange, vStart..<vEnd))
-                i = vEnd
+                // 閉じていない引用符（末尾のエスケープも含む）は行末までとする。
+                let end = storage.scan(in: (vStart + 1)..<range.upperBound,
+                                       targets: [quote], escape: FC.backSlash).map { $0.index + 1 } ?? range.upperBound
+                res.append((keyRange, vStart..<end))
+                i = end
                 continue
             }
 
-            while vEnd < range.upperBound {
-                let b = bytes[vEnd]
-                if isSpaceOrTab(b) { break }
-                vEnd += 1
-            }
-            res.append((keyRange, vStart..<vEnd))
-            i = vEnd
+            let end = tokenEnd(from: vStart, to: range.upperBound)
+            res.append((keyRange, vStart..<end))
+            i = end
         }
-
         return res
     }
 
     private func findIPv4Ranges(in range: Range<Int>, stringRanges: [Range<Int>]) -> [Range<Int>] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
-        @inline(__always)
-        func isInString(_ pos: Int) -> Bool {
-            for r in stringRanges {
-                if pos >= r.lowerBound && pos < r.upperBound { return true }
-            }
-            return false
-        }
-
         var res: [Range<Int>] = []
         res.reserveCapacity(8)
 
         var i = range.lowerBound
-        while i < range.upperBound {
-            if isInString(i) { i += 1; continue }
-            if !bytes[i].isAsciiDigit { i += 1; continue }
-
-            let start = i
+        while let digit = storage.scan(in: i..<range.upperBound, targets: _digits, escape: nil) {
+            let start = digit.index
+            if let sr = stringRanges.first(where: { $0.contains(start) }) {
+                i = sr.upperBound
+                continue
+            }
+            let end = storage.skip(in: start..<range.upperBound, allowed: _addressBytes,
+                                   includeNonASCII: false, direction: .forward)?.upperBound ?? (start + 1)
             var dots = 0
-            var j = i
-            while j < range.upperBound {
-                let b = bytes[j]
-                if b.isAsciiDigit { j += 1; continue }
-                if b == FC.period { dots += 1; j += 1; continue }
-                break
+            var j = start
+            while let dot = storage.scan(in: j..<end, targets: [FC.period], escape: nil) {
+                dots += 1
+                if dots > 3 { break }
+                j = dot.index + 1
             }
-
-            if dots == 3, j > start, bytes[j - 1].isAsciiDigit {
-                res.append(start..<j)
+            if dots == 3, storage.ascii(at: end - 1)?.isAsciiDigit == true {
+                res.append(start..<end)
             }
-
-            i = max(j, start + 1)
+            i = end
         }
-
         return res
     }
 
     private func findMacRanges(in range: Range<Int>, stringRanges: [Range<Int>]) -> [Range<Int>] {
         if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
-        @inline(__always)
-        func isInString(_ pos: Int) -> Bool {
-            for r in stringRanges {
-                if pos >= r.lowerBound && pos < r.upperBound { return true }
-            }
-            return false
-        }
 
         @inline(__always)
         func isHex(_ b: UInt8) -> Bool {
@@ -886,11 +676,11 @@ final class KSyntaxParserLog: KSyntaxParser {
 
         var i = range.lowerBound
         while i + 16 < range.upperBound {
-            if isInString(i) { i += 1; continue }
+            if let sr = stringRanges.first(where: { $0.contains(i) }) { i = sr.upperBound; continue }
 
             var ok = true
             for k in 0..<17 {
-                let b = bytes[i + k]
+                guard let b = storage.ascii(at: i + k) else { ok = false; break }
                 if k % 3 == 2 {
                     if b != FC.colon && b != FC.minus { ok = false; break }
                 } else {
@@ -912,14 +702,13 @@ final class KSyntaxParserLog: KSyntaxParser {
 
     private func isQuoted(range: Range<Int>) -> Bool {
         if range.count < 2 { return false }
-        let bytes = storage.skeletonString.bytes
-        let a = bytes[range.lowerBound]
-        let b = bytes[range.upperBound - 1]
+        let a = storage.ascii(at: range.lowerBound)
+        let b = storage.ascii(at: range.upperBound - 1)
         return (a == FC.doubleQuote && b == FC.doubleQuote) || (a == FC.singleQuote && b == FC.singleQuote)
     }
 
-    private func isSeverityToken(bytes: [UInt8], range: Range<Int>) -> Bool {
-        let lowered = lowercasedToken(bytes: bytes, range: range)
+    private func isSeverityToken(range: Range<Int>) -> Bool {
+        let lowered = lowercasedToken(range: range)
         if lowered.isEmpty { return false }
 
         if lowered == _tokenError { return true }
@@ -940,9 +729,9 @@ final class KSyntaxParserLog: KSyntaxParser {
         return false
     }
 
-    private func severityRank(bytes: [UInt8], range: Range<Int>) -> Int? {
+    private func severityRank(range: Range<Int>) -> Int? {
         // 0=trace,1=debug,2=info,3=warn,4=error,5=critical
-        let lowered = lowercasedToken(bytes: bytes, range: range)
+        let lowered = lowercasedToken(range: range)
         if lowered.isEmpty { return nil }
 
         if lowered == _tokenWarn || lowered == _tokenWarning { return 3 }
@@ -955,8 +744,8 @@ final class KSyntaxParserLog: KSyntaxParser {
         return nil
     }
 
-    private func isCommonKeyToken(bytes: [UInt8], range: Range<Int>) -> Bool {
-        let lowered = lowercasedToken(bytes: bytes, range: range)
+    private func isCommonKeyToken(range: Range<Int>) -> Bool {
+        let lowered = lowercasedToken(range: range)
         if lowered == _tokenSrc { return true }
         if lowered == _tokenDst { return true }
         if lowered == _tokenSpt { return true }
@@ -975,37 +764,24 @@ final class KSyntaxParserLog: KSyntaxParser {
         return false
     }
 
-    private func lowercasedToken(bytes: [UInt8], range: Range<Int>) -> [UInt8] {
-        if range.isEmpty { return [] }
+    private func lowercasedToken(range: Range<Int>) -> [UInt8] {
+        // 最長の判定対象はsourceport。長いtokenや非ASCIIを含むtokenは一致しない。
+        guard !range.isEmpty, range.count <= 10 else { return [] }
         var res: [UInt8] = []
-        res.reserveCapacity(min(32, range.count))
-
-        var i = range.lowerBound
-        while i < range.upperBound {
-            let b = bytes[i]
-            if b >= 0x41 && b <= 0x5A {
-                res.append(b + 0x20)
-            } else {
-                res.append(b)
-            }
-            i += 1
+        res.reserveCapacity(range.count)
+        for index in range {
+            guard let b = storage.ascii(at: index) else { return [] }
+            res.append(b.isAsciiUpper ? b + 0x20 : b)
         }
         return res
     }
 
     private func findByte(_ b: UInt8, in range: Range<Int>) -> Int? {
-        if range.isEmpty { return nil }
-        let bytes = storage.skeletonString.bytes
-        var i = range.lowerBound
-        while i < range.upperBound {
-            if bytes[i] == b { return i }
-            i += 1
-        }
-        return nil
+        storage.scan(in: range, targets: [b], escape: nil)?.index
     }
-    
-    private func isPortKeyToken(bytes: [UInt8], range: Range<Int>) -> Bool {
-        let lowered = lowercasedToken(bytes: bytes, range: range)
+
+    private func isPortKeyToken(range: Range<Int>) -> Bool {
+        let lowered = lowercasedToken(range: range)
         if lowered == Array("port".utf8) { return true }
         if lowered == Array("sport".utf8) { return true }
         if lowered == Array("dport".utf8) { return true }
@@ -1016,13 +792,12 @@ final class KSyntaxParserLog: KSyntaxParser {
         return false
     }
 
-    private func isPortNumberToken(bytes: [UInt8], range: Range<Int>) -> Bool {
+    private func isPortNumberToken(range: Range<Int>) -> Bool {
         if range.isEmpty { return false }
 
         var value = 0
         for i in range {
-            let b = bytes[i]
-            if !b.isAsciiDigit { return false }
+            guard let b = storage.ascii(at: i), b.isAsciiDigit else { return false }
             value = value * 10 + Int(b - 0x30)
             if value > 65535 { return false }
         }
