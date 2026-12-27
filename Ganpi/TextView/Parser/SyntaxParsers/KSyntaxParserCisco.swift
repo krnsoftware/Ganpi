@@ -25,19 +25,25 @@ final class KSyntaxParserCisco: KSyntaxParser {
     // MARK: - Properties
 
     // ---- Detect / outline 用トークン
-    private let _tokenInterface: [UInt8] = Array("interface".utf8)
-    private let _tokenRouter: [UInt8] = Array("router".utf8)
-    private let _tokenLine: [UInt8] = Array("line".utf8)
-    private let _tokenIp: [UInt8] = Array("ip".utf8)
-    private let _tokenAccessList: [UInt8] = Array("access-list".utf8)
-    private let _tokenRouteMap: [UInt8] = Array("route-map".utf8)
-    private let _tokenPolicyMap: [UInt8] = Array("policy-map".utf8)
-    private let _tokenClassMap: [UInt8] = Array("class-map".utf8)
-    private let _tokenBanner: [UInt8] = Array("banner".utf8)
-    private let _tokenNo: [UInt8] = Array("no".utf8)
+    private let _tokenInterface = "interface"
+    private let _tokenRouter = "router"
+    private let _tokenLine = "line"
+    private let _tokenIp = "ip"
+    private let _tokenAccessList = "access-list"
+    private let _tokenRouteMap = "route-map"
+    private let _tokenPolicyMap = "policy-map"
+    private let _tokenClassMap = "class-map"
+    private let _tokenBanner = "banner"
+    private let _tokenNo = "no"
 
     // banner の探索で遡る最大行数（巨大ファイルでも軽快さを優先）
     private let _bannerLookbackMaxLines: Int = 200
+
+    private static let _spaceBytes = [FC.space, FC.tab]
+    private static let _quoteBytes = [FC.doubleQuote, FC.singleQuote]
+    private static let _wordBytes = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./:".utf8)
+    private static let _digitBytes = Array("0123456789".utf8)
+    private static let _numericBytes = _digitBytes + [FC.period, FC.slash]
 
     // MARK: - Init
 
@@ -148,8 +154,6 @@ final class KSyntaxParserCisco: KSyntaxParser {
     override func attributes(in range: Range<Int>, tabWidth: Int) -> [KAttributedSpan] {
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
         let lineRange = storage.lineRange(contains: range)
         if lineRange.isEmpty { return [] }
 
@@ -188,11 +192,11 @@ final class KSyntaxParserCisco: KSyntaxParser {
             }
 
             // 行頭空白をスキップ
-            let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+            let head = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
             if head >= lr.upperBound { continue }
 
             // 行頭コメント（!）
-            if bytes[head] == FC.exclamation {
+            if storage.ascii(at: head) == FC.exclamation {
                 emit(lr, .comment, &spans)
                 continue
             }
@@ -207,14 +211,14 @@ final class KSyntaxParserCisco: KSyntaxParser {
             let headTokens = scanTokens(in: head..<lr.upperBound, stringRanges: stringRanges)
             if let first = headTokens.first {
                 // 行頭 no
-                if tokenEquals(bytes, first, _tokenNo) {
+                if tokenEquals(first, _tokenNo) {
                     emit(first, .keyword, &spans)
                 } else {
                     // 構造語は先頭トークンだけ強調（ip access-list は 2トークン目まで）
-                    if tokenEquals(bytes, first, _tokenIp) {
+                    if tokenEquals(first, _tokenIp) {
                         if headTokens.count >= 2 {
                             let second = headTokens[1]
-                            if tokenEquals(bytes, second, _tokenAccessList) {
+                            if tokenEquals(second, _tokenAccessList) {
                                 emit(first.lowerBound..<second.upperBound, .keyword, &spans)
                             } else {
                                 emit(first, .keyword, &spans)
@@ -222,13 +226,13 @@ final class KSyntaxParserCisco: KSyntaxParser {
                         } else {
                             emit(first, .keyword, &spans)
                         }
-                    } else if tokenEquals(bytes, first, _tokenInterface)
-                                || tokenEquals(bytes, first, _tokenRouter)
-                                || tokenEquals(bytes, first, _tokenLine)
-                                || tokenEquals(bytes, first, _tokenRouteMap)
-                                || tokenEquals(bytes, first, _tokenPolicyMap)
-                                || tokenEquals(bytes, first, _tokenClassMap)
-                                || tokenEquals(bytes, first, _tokenBanner) {
+                    } else if tokenEquals(first, _tokenInterface)
+                                || tokenEquals(first, _tokenRouter)
+                                || tokenEquals(first, _tokenLine)
+                                || tokenEquals(first, _tokenRouteMap)
+                                || tokenEquals(first, _tokenPolicyMap)
+                                || tokenEquals(first, _tokenClassMap)
+                                || tokenEquals(first, _tokenBanner) {
                         emit(first, .keyword, &spans)
                     }
                 }
@@ -236,7 +240,7 @@ final class KSyntaxParserCisco: KSyntaxParser {
 
             // ---- 数値 / IP 系
             for tr in headTokens {
-                if isNumericToken(bytes: bytes, range: tr) {
+                if isNumericToken(range: tr) {
                     emit(tr, .number, &spans)
                 }
             }
@@ -246,49 +250,20 @@ final class KSyntaxParserCisco: KSyntaxParser {
     }
 
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
-        if n == 0 { return nil }
-        if index < 0 || index > n { return nil }
+        let n = storage.count
+        guard index >= 0, index <= n else { return nil }
 
-        @inline(__always)
-        func isWordByte(_ b: UInt8) -> Bool {
-            if b.isAsciiAlpha || b.isAsciiDigit { return true }
-            if b == FC.underscore { return true }
-            if b == FC.minus { return true }
-            if b == FC.period { return true }
-            if b == FC.slash { return true }
-            if b == FC.colon { return true }
-            return false
-        }
-
-        var p: Int? = nil
-        if index < n, isWordByte(bytes[index]) {
-            p = index
-        } else if index > 0, isWordByte(bytes[index - 1]) {
-            p = index - 1
-        }
-        guard let pos = p else { return nil }
-
-        var start = pos
-        while start > 0, isWordByte(bytes[start - 1]) {
-            start -= 1
-        }
-
-        var end = pos + 1
-        while end < n, isWordByte(bytes[end]) {
-            end += 1
-        }
-
-        if start >= end { return nil }
+        // 旧Skeletonで識別子相当としていた非ASCII文字も明示的に許容する。
+        let start = storage.skip(in: 0..<index, allowed: Self._wordBytes,
+                                 includeNonASCII: true, direction: .backward)?.lowerBound ?? index
+        let end = storage.skip(in: index..<n, allowed: Self._wordBytes,
+                               includeNonASCII: true, direction: .forward)?.upperBound ?? index
+        guard start < end else { return nil }
         return start..<end
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
@@ -303,8 +278,8 @@ final class KSyntaxParserCisco: KSyntaxParser {
         // inner: 現在行（コメント/空行は除外）
         var inner: String? = nil
         do {
-            let head = skeleton.skipSpaces(from: lineRange.lowerBound, to: lineRange.upperBound)
-            if head < lineRange.upperBound, bytes[head] != FC.exclamation {
+            let head = skipSpaces(from: lineRange.lowerBound, to: lineRange.upperBound)
+            if head < lineRange.upperBound, storage.ascii(at: head) != FC.exclamation {
                 let t = trimmedLineString(lineRange)
                 if !t.isEmpty { inner = t }
             }
@@ -317,25 +292,25 @@ final class KSyntaxParserCisco: KSyntaxParser {
             let r = storage.lineRange(atLineIndex: l)
             if r.isEmpty { l -= 1; continue }
 
-            let head = skeleton.skipSpaces(from: r.lowerBound, to: r.upperBound)
+            let head = skipSpaces(from: r.lowerBound, to: r.upperBound)
             if head >= r.upperBound { l -= 1; continue }
-            if bytes[head] == FC.exclamation { l -= 1; continue }
+            if storage.ascii(at: head) == FC.exclamation { l -= 1; continue }
 
             let tokens = scanTokens(in: head..<r.upperBound, stringRanges: [])
             if tokens.isEmpty { l -= 1; continue }
 
-            if tokenEquals(bytes, tokens[0], _tokenInterface)
-                || tokenEquals(bytes, tokens[0], _tokenRouter)
-                || tokenEquals(bytes, tokens[0], _tokenLine)
-                || tokenEquals(bytes, tokens[0], _tokenRouteMap)
-                || tokenEquals(bytes, tokens[0], _tokenPolicyMap)
-                || tokenEquals(bytes, tokens[0], _tokenClassMap) {
+            if tokenEquals(tokens[0], _tokenInterface)
+                || tokenEquals(tokens[0], _tokenRouter)
+                || tokenEquals(tokens[0], _tokenLine)
+                || tokenEquals(tokens[0], _tokenRouteMap)
+                || tokenEquals(tokens[0], _tokenPolicyMap)
+                || tokenEquals(tokens[0], _tokenClassMap) {
                 outer = trimmedLineString(r)
                 break
             }
 
-            if tokenEquals(bytes, tokens[0], _tokenIp), tokens.count >= 2 {
-                if tokenEquals(bytes, tokens[1], _tokenAccessList) {
+            if tokenEquals(tokens[0], _tokenIp), tokens.count >= 2 {
+                if tokenEquals(tokens[1], _tokenAccessList) {
                     outer = trimmedLineString(r)
                     break
                 }
@@ -349,8 +324,6 @@ final class KSyntaxParserCisco: KSyntaxParser {
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
 
         let lineCount = storage.hardLineCount
         if lineCount <= 0 { return [] }
@@ -358,8 +331,8 @@ final class KSyntaxParserCisco: KSyntaxParser {
         let startLine: Int
         let endLine: Int
         if let r = range {
-            let a = max(0, min(r.lowerBound, bytes.count))
-            let b = max(0, min(max(r.upperBound - 1, r.lowerBound), bytes.count))
+            let a = max(0, min(r.lowerBound, storage.count))
+            let b = max(0, min(max(r.upperBound - 1, r.lowerBound), storage.count))
             startLine = storage.lineIndex(at: a)
             endLine = storage.lineIndex(at: b)
         } else {
@@ -374,26 +347,26 @@ final class KSyntaxParserCisco: KSyntaxParser {
             let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
-            let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+            let head = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
             if head >= lr.upperBound { continue }
-            if bytes[head] == FC.exclamation { continue }
+            if storage.ascii(at: head) == FC.exclamation { continue }
 
             let tokens = scanTokens(in: head..<lr.upperBound, stringRanges: [])
             if tokens.isEmpty { continue }
 
-            if tokenEquals(bytes, tokens[0], _tokenInterface)
-                || tokenEquals(bytes, tokens[0], _tokenRouter)
-                || tokenEquals(bytes, tokens[0], _tokenLine)
-                || tokenEquals(bytes, tokens[0], _tokenRouteMap)
-                || tokenEquals(bytes, tokens[0], _tokenPolicyMap)
-                || tokenEquals(bytes, tokens[0], _tokenClassMap) {
+            if tokenEquals(tokens[0], _tokenInterface)
+                || tokenEquals(tokens[0], _tokenRouter)
+                || tokenEquals(tokens[0], _tokenLine)
+                || tokenEquals(tokens[0], _tokenRouteMap)
+                || tokenEquals(tokens[0], _tokenPolicyMap)
+                || tokenEquals(tokens[0], _tokenClassMap) {
                 let name = lrTrimmedRange(lr)
                 items.append(KOutlineItem(kind: .heading, nameRange: name, level: 0, isSingleton: false))
                 continue
             }
 
-            if tokenEquals(bytes, tokens[0], _tokenIp), tokens.count >= 2 {
-                if tokenEquals(bytes, tokens[1], _tokenAccessList) {
+            if tokenEquals(tokens[0], _tokenIp), tokens.count >= 2 {
+                if tokenEquals(tokens[1], _tokenAccessList) {
                     let name = lrTrimmedRange(lr)
                     items.append(KOutlineItem(kind: .heading, nameRange: name, level: 0, isSingleton: false))
                     continue
@@ -407,189 +380,69 @@ final class KSyntaxParserCisco: KSyntaxParser {
     // MARK: - Helpers
 
     private func lrTrimmedRange(_ lr: Range<Int>) -> Range<Int> {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
-        var start = lr.lowerBound
-        var end = lr.upperBound
-
-        start = skeleton.skipSpaces(from: start, to: end)
-        while end > start {
-            let b = bytes[end - 1]
-            if b == FC.space || b == FC.tab {
-                end -= 1
-                continue
-            }
-            break
-        }
-
+        let start = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+        let end = storage.skip(in: start..<lr.upperBound, allowed: Self._spaceBytes,
+                               includeNonASCII: false, direction: .backward)?.lowerBound ?? lr.upperBound
         if start >= end { return lr.lowerBound..<lr.lowerBound }
         return start..<end
     }
 
+    private func skipSpaces(from index: Int, to end: Int) -> Int {
+        storage.skip(in: index..<end, allowed: Self._spaceBytes,
+                     includeNonASCII: false, direction: .forward)?.upperBound ?? index
+    }
+
     private func findQuotedStrings(in range: Range<Int>) -> [Range<Int>] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
         var res: [Range<Int>] = []
         res.reserveCapacity(4)
 
         var i = range.lowerBound
-        var inDouble = false
-        var inSingle = false
-        var start = 0
-
-        while i < range.upperBound {
-            let b = bytes[i]
-
-            if inDouble {
-                if b == FC.backSlash {
-                    i += 2
-                    continue
-                }
-                if b == FC.doubleQuote {
-                    res.append(start..<(i + 1))
-                    inDouble = false
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            }
-
-            if inSingle {
-                if b == FC.backSlash {
-                    i += 2
-                    continue
-                }
-                if b == FC.singleQuote {
-                    res.append(start..<(i + 1))
-                    inSingle = false
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            }
-
-            if b == FC.doubleQuote {
-                inDouble = true
-                start = i
-                i += 1
-                continue
-            }
-
-            if b == FC.singleQuote {
-                inSingle = true
-                start = i
-                i += 1
-                continue
-            }
-
-            i += 1
+        while i < range.upperBound,
+              let opening = storage.scan(in: i..<range.upperBound, targets: Self._quoteBytes, escape: nil) {
+            guard let closing = storage.scan(in: (opening.index + 1)..<range.upperBound,
+                                              targets: [opening.ascii], escape: FC.backSlash) else { break }
+            i = closing.index + 1
+            res.append(opening.index..<i)
         }
-
         return res
     }
 
     private func scanTokens(in range: Range<Int>, stringRanges: [Range<Int>]) -> [Range<Int>] {
-        if range.isEmpty { return [] }
-
-        let bytes = storage.skeletonString.bytes
-
-        @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func isInString(_ pos: Int) -> Bool {
-            for r in stringRanges {
-                if pos >= r.lowerBound && pos < r.upperBound { return true }
-            }
-            return false
-        }
-
         var tokens: [Range<Int>] = []
         tokens.reserveCapacity(16)
 
         var i = range.lowerBound
         while i < range.upperBound {
-            while i < range.upperBound, isSpaceOrTab(bytes[i]) { i += 1 }
+            i = skipSpaces(from: i, to: range.upperBound)
             if i >= range.upperBound { break }
 
-            if isInString(i) {
-                if let sr = stringRanges.first(where: { i >= $0.lowerBound && i < $0.upperBound }) {
-                    i = sr.upperBound
-                    continue
-                }
+            if let sr = stringRanges.first(where: { $0.contains(i) }) {
+                i = sr.upperBound
+                continue
             }
 
             let start = i
-            while i < range.upperBound {
-                let b = bytes[i]
-                if isSpaceOrTab(b) { break }
-                i += 1
-            }
-            let end = i
-            if start < end {
-                tokens.append(start..<end)
+            i = storage.scan(in: i..<range.upperBound, targets: Self._spaceBytes, escape: nil)?.index ?? range.upperBound
+            if start < i {
+                tokens.append(start..<i)
             }
         }
 
         return tokens
     }
 
-    private func tokenEquals(_ bytes: [UInt8], _ range: Range<Int>, _ token: [UInt8]) -> Bool {
-        let len = range.count
-        if len != token.count { return false }
-        if len == 0 { return true }
-
-        var i = 0
-        for p in range {
-            if bytes[p] != token[i] { return false }
-            i += 1
-        }
-        return true
+    private func tokenEquals(_ range: Range<Int>, _ token: String) -> Bool {
+        storage.compare(range, with: token) == 0
     }
 
-    private func isNumericToken(bytes: [UInt8], range: Range<Int>) -> Bool {
-        if range.isEmpty { return false }
-
-        var hasDigit = false
-        var hasDot = false
-        var hasSlash = false
-
-        for i in range {
-            let b = bytes[i]
-
-            if b.isAsciiDigit {
-                hasDigit = true
-                continue
-            }
-            if b == FC.period {
-                hasDot = true
-                continue
-            }
-            if b == FC.slash {
-                hasSlash = true
-                continue
-            }
-
-            if b.isAsciiAlpha {
-                return false
-            }
-            return false
-        }
-
-        if !hasDigit { return false }
-        if hasDot { return true }
-        if hasSlash { return true }
-        return true
+    private func isNumericToken(range: Range<Int>) -> Bool {
+        guard !range.isEmpty else { return false }
+        guard storage.skip(in: range, allowed: Self._numericBytes,
+                           includeNonASCII: false, direction: .forward) == range else { return false }
+        return storage.scan(in: range, targets: Self._digitBytes, escape: nil) != nil
     }
 
     private func findBannerRanges(covering lineRange: Range<Int>) -> [Range<Int>] {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
 
         let startLine = storage.lineIndex(at: lineRange.lowerBound)
         let endLine = storage.lineIndex(at: max(lineRange.upperBound - 1, lineRange.lowerBound))
@@ -600,17 +453,17 @@ final class KSyntaxParserCisco: KSyntaxParser {
         res.reserveCapacity(1)
 
         var inBanner = false
-        var delimiter: UInt8 = 0
+        var delimiter = ""
         var bannerStart: Int = 0
 
         for line in lookbackStartLine...endLine {
             let lr = storage.lineRange(atLineIndex: line)
             if lr.isEmpty { continue }
 
-            let head = skeleton.skipSpaces(from: lr.lowerBound, to: lr.upperBound)
+            let head = skipSpaces(from: lr.lowerBound, to: lr.upperBound)
             if head >= lr.upperBound { continue }
 
-            if bytes[head] == FC.exclamation {
+            if storage.ascii(at: head) == FC.exclamation {
                 if inBanner {
                     // banner 内の ! は文字列扱い
                 } else {
@@ -619,14 +472,14 @@ final class KSyntaxParserCisco: KSyntaxParser {
             }
 
             if inBanner {
-                if let end = findByte(delimiter, in: head..<lr.upperBound) {
-                    let bannerEnd = end + 1
+                if let close = storage.find(delimiter, in: head..<lr.upperBound, direction: .forward) {
+                    let bannerEnd = close.upperBound
                     let block = bannerStart..<bannerEnd
                     if !block.clamped(to: lineRange).isEmpty {
                         res.append(block)
                     }
                     inBanner = false
-                    delimiter = 0
+                    delimiter = ""
                     bannerStart = 0
                 } else {
                     let block = head..<lr.upperBound
@@ -640,32 +493,25 @@ final class KSyntaxParserCisco: KSyntaxParser {
             let tokens = scanTokens(in: head..<lr.upperBound, stringRanges: [])
             if tokens.isEmpty { continue }
 
-            if !tokenEquals(bytes, tokens[0], _tokenBanner) { continue }
+            if !tokenEquals(tokens[0], _tokenBanner) { continue }
 
-            // delimiter 取得：banner + type token の次の 1byte
-            var p = tokens[0].upperBound
-            p = skeleton.skipSpaces(from: p, to: lr.upperBound)
-
-            while p < lr.upperBound {
-                let b = bytes[p]
-                if b == FC.space || b == FC.tab { break }
-                p += 1
-            }
-            p = skeleton.skipSpaces(from: p, to: lr.upperBound)
+            // banner + type token の次の1文字を、実際の区切り文字として保持する。
+            if tokens.count < 2 { continue }
+            let p = skipSpaces(from: tokens[1].upperBound, to: lr.upperBound)
             if p >= lr.upperBound { continue }
 
-            delimiter = bytes[p]
+            delimiter = storage.string(in: p..<(p + 1))
             inBanner = true
             bannerStart = p
 
-            if let end = findByte(delimiter, in: (p + 1)..<lr.upperBound) {
-                let bannerEnd = end + 1
+            if let close = storage.find(delimiter, in: (p + 1)..<lr.upperBound, direction: .forward) {
+                let bannerEnd = close.upperBound
                 let block = bannerStart..<bannerEnd
                 if !block.clamped(to: lineRange).isEmpty {
                     res.append(block)
                 }
                 inBanner = false
-                delimiter = 0
+                delimiter = ""
                 bannerStart = 0
             } else {
                 let block = bannerStart..<lr.upperBound
@@ -696,15 +542,4 @@ final class KSyntaxParserCisco: KSyntaxParser {
         return merged
     }
 
-    private func findByte(_ b: UInt8, in range: Range<Int>) -> Int? {
-        if range.isEmpty { return nil }
-
-        let bytes = storage.skeletonString.bytes
-        var i = range.lowerBound
-        while i < range.upperBound {
-            if bytes[i] == b { return i }
-            i += 1
-        }
-        return nil
-    }
 }
