@@ -12,10 +12,15 @@ import AppKit
 
 // Observingに使用するenumとstruct
 struct KStorageModifiedInfo {
-    let range: Range<Int>
-    let insertedCount: Int
+    let coordinates: KIndexedString.EditCoordinates
     let deletedNewlineCount: Int
     let insertedNewlineCount: Int
+    // 編集を指示したビューの識別子。ストレージはビューを所有しない。
+    let origin: ObjectIdentifier?
+
+    // 既存のレイアウト・パーサー向けの実変更範囲。
+    var range: Range<Int> { coordinates.oldRange }
+    var insertedCount: Int { coordinates.newRange.count }
 }
 
 enum KStorageModified {
@@ -137,6 +142,10 @@ protocol KTextStorageWritable: KTextStorageCommon {
 
     @discardableResult
     func replaceString(in range: Range<Int>, with newString: String) -> Bool
+
+    @discardableResult
+    func replaceStringWithResult(in range: Range<Int>, with newString: String,
+                                 origin: ObjectIdentifier?) -> KStorageModifiedInfo?
 
     @discardableResult
     func insertCharacter(_ character: Character, at index: Int) -> Bool
@@ -385,10 +394,16 @@ final class KTextStorage: KTextStorageProtocol {
         _undoBlobDirectory = undoBlobDirectory
     }
     
-    // 最終的に全ての文字列の変更はこのメソッドを通じて行う。
     @discardableResult
     func replaceString(in range: Range<Int>, with newString: String) -> Bool {
-        guard range.lowerBound >= 0, range.upperBound <= count else { return false }
+        replaceStringWithResult(in: range, with: newString, origin: nil) != nil
+    }
+
+    // 最終的に全ての文字列の変更はこのメソッドを通じて行う。
+    @discardableResult
+    func replaceStringWithResult(in range: Range<Int>, with newString: String,
+                                 origin: ObjectIdentifier?) -> KStorageModifiedInfo? {
+        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
 
         // deleteBufferは実際の削除指示の範囲。Undoのため拡張された範囲とは区別する。
         let delegate = !_undoManager.isPerformingUndoRedo && range.count >= 2
@@ -404,7 +419,7 @@ final class KTextStorage: KTextStorageProtocol {
             edit = try _indexed.replace(in: range, with: newString)
         } catch {
             log("Replace failed: \(error)", from: self)
-            return false
+            return nil
         }
 
         // replace成功後の実範囲の読取りは有効であることがC APIの契約。
@@ -426,13 +441,12 @@ final class KTextStorage: KTextStorageProtocol {
 
         _parser.noteEdit(oldRange: edit.oldRange, newCount: edit.newRange.count)
 
-        notifyObservers(.textChanged(info: .init(
-            range: edit.oldRange,
-            insertedCount: edit.newRange.count,
-            deletedNewlineCount: oldReturnCount,
-            insertedNewlineCount: newReturnCount
-        )))
-        return true
+        let info = KStorageModifiedInfo(coordinates: edit.coordinates,
+                                        deletedNewlineCount: oldReturnCount,
+                                        insertedNewlineCount: newReturnCount,
+                                        origin: origin)
+        notifyObservers(.textChanged(info: info))
+        return info
     }
 
     // LF単体だけを改行として扱う従来の規約。CRLFは1クラスタだが対象外。

@@ -92,17 +92,9 @@ final class KJumpHistory {
         }
     
     private func adjust(index: Int, for info: KStorageModifiedInfo) -> Int {
-        let delta = info.insertedCount - info.range.count
-        
-        if index < info.range.lowerBound {
-            return index
-        } else if index > info.range.upperBound {
-            return index + delta
-        } else {
-            return info.range.lowerBound
-        }
+        return info.coordinates.adjustedIndex(index, affinity: .before)
     }
-    
+
     private func lineIndex(at index: Int) -> Int {
         let clampedIndex = max(0, min(index, _textStorageRef.count))
         return _textStorageRef.lineIndex(at: clampedIndex)

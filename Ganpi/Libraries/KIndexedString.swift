@@ -27,10 +27,99 @@ final class KIndexedString {
         }
     }
 
-    struct EditResult {
+    // 指定したUTF-8位置が書記素の内部にある場合、どちらの境界を採用するか。
+    enum Affinity: Equatable {
+        case before
+        case after
+    }
+
+    struct Boundary {
+        let before: Int
+        let after: Int
+
+        func index(for affinity: Affinity) -> Int {
+            affinity == .before ? before : after
+        }
+    }
+
+    // 編集指示と実際の書記素境界変化を区別して保持する。
+    // 元の文書を参照せず、編集後に旧座標を変換するための値型。
+    struct EditCoordinates {
+        let requestedRange: Range<Int>
         let oldRange: Range<Int>
         let newRange: Range<Int>
+        let insertedRange: Range<Int>
+        let startBoundary: Boundary
+        let endBoundary: Boundary
+        // 指定範囲の外側で再分割された文字の旧境界の対応。
+        fileprivate let _prefix: [Boundary]
+        fileprivate let _suffix: [Boundary]
+
+        var caretAfterEdit: Int { endBoundary.after }
+        var delta: Int { newRange.count - oldRange.count }
+
+        func adjustedIndex(_ index: Int, affinity: Affinity) -> Int {
+            if index < oldRange.lowerBound { return index }
+            if index > oldRange.upperBound { return index + delta }
+
+            if index < requestedRange.lowerBound {
+                let offset = index - oldRange.lowerBound
+                if offset < _prefix.count { return _prefix[offset].index(for: affinity) }
+                return newRange.lowerBound
+            }
+            if index > requestedRange.upperBound {
+                let offset = index - requestedRange.upperBound - 1
+                if offset < _suffix.count { return _suffix[offset].index(for: affinity) }
+                return newRange.upperBound
+            }
+
+            if requestedRange.isEmpty {
+                return affinity == .before ? startBoundary.before : endBoundary.after
+            }
+            if index == requestedRange.lowerBound { return startBoundary.index(for: affinity) }
+            if index == requestedRange.upperBound { return endBoundary.index(for: affinity) }
+            return affinity == .before ? startBoundary.before : endBoundary.after
+        }
+
+        // 他のビューの選択範囲を変換する。既存の範囲分類の方針を維持する。
+        func adjustedSelection(_ selection: Range<Int>) -> Range<Int> {
+            if selection.isEmpty {
+                let index = adjustedIndex(selection.lowerBound, affinity: .after)
+                return index..<index
+            }
+            if selection == requestedRange {
+                return insertedRange
+            }
+
+            let lower: Int
+            let upper: Int
+            if selection.upperBound <= requestedRange.lowerBound {
+                lower = adjustedIndex(selection.lowerBound, affinity: .before)
+                // 元の選択内容を含む書記素を選ぶ。境界が消えた場合は外側に丸める。
+                upper = selection.upperBound == requestedRange.lowerBound
+                    ? startBoundary.after : adjustedIndex(selection.upperBound, affinity: .after)
+            } else if selection.lowerBound >= requestedRange.upperBound {
+                lower = selection.lowerBound == requestedRange.upperBound
+                    ? endBoundary.before : adjustedIndex(selection.lowerBound, affinity: .before)
+                upper = adjustedIndex(selection.upperBound, affinity: .after)
+            } else if selection.lowerBound <= requestedRange.lowerBound,
+                      selection.upperBound >= requestedRange.upperBound {
+                lower = adjustedIndex(selection.lowerBound, affinity: .before)
+                upper = adjustedIndex(selection.upperBound, affinity: .after)
+            } else {
+                let index = adjustedIndex(selection.upperBound, affinity: .after)
+                return index..<index
+            }
+            return lower..<max(lower, upper)
+        }
+    }
+
+    struct EditResult {
+        let coordinates: EditCoordinates
         let oldString: String
+
+        var oldRange: Range<Int> { coordinates.oldRange }
+        var newRange: Range<Int> { coordinates.newRange }
     }
 
     struct ScanResult {
@@ -167,6 +256,9 @@ final class KIndexedString {
     @discardableResult
     func replace(in range: Range<Int>, with string: String) throws -> EditResult {
         let cRange = try Self.makeRange(range)
+        let startByte = try byteCount(in: 0..<range.lowerBound)
+        let removedBytes = try byteCount(in: range)
+        let insertedBytes = string.utf8.count
         var result = kindstring_edit_result()
         defer { kindstring_edit_result_dispose(&result) }
 
@@ -186,11 +278,86 @@ final class KIndexedString {
             oldString = String(decoding: bytes, as: UTF8.self)
         }
 
-        return EditResult(
+        let coordinates = editCoordinates(
+            requestedRange: range,
             oldRange: Self.makeSwiftRange(result.old_range),
             newRange: Self.makeSwiftRange(result.new_range),
-            oldString: oldString
+            oldString: oldString,
+            startByte: startByte,
+            removedBytes: removedBytes,
+            insertedBytes: insertedBytes
         )
+        return EditResult(coordinates: coordinates, oldString: oldString)
+    }
+
+    // 編集後のUTF-8位置を、その位置を挟む書記素境界に変換する。
+    // 範囲とバイト位置は成功したCの編集結果から取得している。
+    private func boundary(at byteOffset: Int, in range: Range<Int>) -> Boundary {
+        var lower = range.lowerBound
+        var upper = range.upperBound
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            let offset = try! byteCount(in: 0..<middle)
+            if offset < byteOffset { lower = middle + 1 } else { upper = middle }
+        }
+        let offset = try! byteCount(in: 0..<lower)
+        precondition(offset >= byteOffset)
+        if offset == byteOffset { return Boundary(before: lower, after: lower) }
+        precondition(lower > range.lowerBound)
+        return Boundary(before: lower - 1, after: lower)
+    }
+
+    private func editCoordinates(requestedRange: Range<Int>, oldRange: Range<Int>,
+                                 newRange: Range<Int>, oldString: String,
+                                 startByte: Int, removedBytes: Int,
+                                 insertedBytes: Int) -> EditCoordinates {
+        // 指示範囲の外側が変化していなければ両端は確定済みの境界。
+        if requestedRange == oldRange {
+            return EditCoordinates(requestedRange: requestedRange, oldRange: oldRange,
+                                   newRange: newRange, insertedRange: newRange,
+                                   startBoundary: Boundary(before: newRange.lowerBound, after: newRange.lowerBound),
+                                   endBoundary: Boundary(before: newRange.upperBound, after: newRange.upperBound),
+                                   _prefix: [], _suffix: [])
+        }
+        let start = boundary(at: startByte, in: newRange)
+        let end = boundary(at: startByte + insertedBytes, in: newRange)
+        let insertedRange = insertedBytes == 0
+            ? end.after..<end.after : start.before..<end.after
+
+        // 実範囲の拡張部分だけを再取得して、元の境界位置を復元する。
+        // 通常の編集（拡張なし）では追加のハンドルは生成しない。
+        var prefix: [Boundary] = []
+        var suffix: [Boundary] = []
+        let actualStartByte = try! byteCount(in: 0..<newRange.lowerBound)
+        let prefixBytes = startByte - actualStartByte
+        let suffixBytes = oldString.utf8.count - prefixBytes - removedBytes
+        let prefixCount = requestedRange.lowerBound - oldRange.lowerBound
+        let suffixCount = oldRange.upperBound - requestedRange.upperBound
+
+        if prefixCount > 0, prefixBytes >= 0 {
+            let text = String(decoding: oldString.utf8.prefix(prefixBytes), as: UTF8.self)
+            if let indexed = try? KIndexedString(text), indexed.count == prefixCount {
+                prefix = (0..<prefixCount).map {
+                    let offset = try! indexed.byteCount(in: 0..<$0)
+                    return boundary(at: actualStartByte + offset, in: newRange)
+                }
+            }
+        }
+        if suffixCount > 0, suffixBytes >= 0 {
+            let text = String(decoding: oldString.utf8.suffix(suffixBytes), as: UTF8.self)
+            if let indexed = try? KIndexedString(text), indexed.count == suffixCount {
+                suffix = (1...suffixCount).map {
+                    let offset = try! indexed.byteCount(in: 0..<$0)
+                    return boundary(at: startByte + insertedBytes + offset, in: newRange)
+                }
+            }
+        }
+
+        // 拡張部分の再構築に失敗した場合も、adjustedIndexは実範囲の境界に退避する。
+        return EditCoordinates(requestedRange: requestedRange, oldRange: oldRange,
+                               newRange: newRange, insertedRange: insertedRange,
+                               startBoundary: start, endBoundary: end,
+                               _prefix: prefix, _suffix: suffix)
     }
 
     // MARK: - 検索・比較

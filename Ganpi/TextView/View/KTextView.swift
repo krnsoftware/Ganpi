@@ -1924,7 +1924,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
         let s = rawString.normalizedString
         //log("string:\(Array(s))", from: self)
-        textStorage.replaceString(in: range, with: s)
+        guard textStorage.replaceStringWithResult(in: range, with: s,
+                                                  origin: ObjectIdentifier(self)) != nil else { return }
 
         _markedTextRange = nil
         _markedText = NSAttributedString()
@@ -2176,33 +2177,26 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             _suppressJumpHistoryRecording = true
             defer { _suppressJumpHistoryRecording = false }
             
-            let delta = info.insertedCount - info.range.count
-            
-            if info.range.lowerBound == selectionRange.lowerBound ||
-                info.range.upperBound == selectionRange.lowerBound {
-                // このtextviewによる編集。
-                caretIndex = info.range.lowerBound + info.insertedCount
+            let coordinates = info.coordinates
+            let request = coordinates.requestedRange
+            // originが明示されている編集は、他の分割ビューと同じ位置にいても区別する。
+            // 旧来のBool API（originなし）は指定された編集範囲から従来どおり推定する。
+            let isOwnEdit = info.origin.map { $0 == ObjectIdentifier(self) }
+                ?? (request.lowerBound == selectionRange.lowerBound ||
+                    request.upperBound == selectionRange.lowerBound)
+
+            if isOwnEdit {
+                caretIndex = coordinates.caretAfterEdit
                 scrollSelectionToVisible()
-                
             } else {
-                // 他のtextviewやAppleScriptなどによる編集。
-                //log("the text was edited by another object.",from:self)
-                //現在の選択範囲が挿入された範囲に対して、
-                //1. 前方にある場合: 選択範囲は不変
-                //2. 後方にある場合: 選択範囲は挿入された文字列の増減の分だけシフト
-                //3. 挿入部分を完全に包含する場合: 選択部分の終端を文字列の増減分だけシフト
-                //4. 前後に重なっている場合: 挿入部分の末尾にcaretを移動
-                if selectionRange.upperBound < info.range.lowerBound {
-                    // no arrangement of selection
-                } else if selectionRange.lowerBound > info.range.upperBound {
-                    selectionRange = selectionRange.lowerBound + delta..<selectionRange.upperBound + delta
-                } else if selectionRange.lowerBound <= info.range.lowerBound && selectionRange.upperBound >= info.range.upperBound {
-                    selectionRange = selectionRange.lowerBound..<selectionRange.upperBound + delta
+                let adjusted = coordinates.adjustedSelection(selectionRange)
+                if adjusted != selectionRange {
+                    selectionRange = adjusted
                 } else {
-                    caretIndex = selectionRange.upperBound + delta
+                    updateCaretPosition()
                 }
             }
-            
+
             _jumpHistory.adjust(for: info)
             
             updateFrameSizeToFitContent()
@@ -2246,8 +2240,9 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         set {
             let selection = selectionRange
             let repString = newValue
-            textStorage.replaceString(in: selection, with: repString)
-            selectionRange = selection.lowerBound..<selection.lowerBound + repString.count
+            guard let info = textStorage.replaceStringWithResult(in: selection, with: repString,
+                                                                 origin: ObjectIdentifier(self)) else { return }
+            selectionRange = info.coordinates.insertedRange
         }
     }
     

@@ -115,6 +115,70 @@ struct KIndexedStorageTests {
         check(sameBytes(storage.string(in: -2..<(n + 2)), source), "Clamped range")
     }
 
+    // 旧・新の全文から独立にバイト位置を列挙し、挿入範囲と旧座標の変換を照合。
+    static func verifyCoordinates(_ coordinates: KIndexedString.EditCoordinates,
+                                  source: String, requested: Range<Int>, replacement: String,
+                                  target: String) throws {
+        let old = try KIndexedString(source)
+        let new = try KIndexedString(target)
+        let oldOffsets = try (0...old.count).map { try old.byteCount(in: 0..<$0) }
+        let newOffsets = try (0...new.count).map { try new.byteCount(in: 0..<$0) }
+        let startByte = oldOffsets[requested.lowerBound]
+        let oldEndByte = oldOffsets[requested.upperBound]
+        let newEndByte = startByte + replacement.utf8.count
+        func floor(_ offset: Int) -> Int {
+            newOffsets.lastIndex(where: { $0 <= offset })!
+        }
+        func ceil(_ offset: Int) -> Int {
+            newOffsets.firstIndex(where: { $0 >= offset })!
+        }
+        check(coordinates.requestedRange == requested, "Requested edit range")
+        check(coordinates.startBoundary.before == floor(startByte) &&
+              coordinates.startBoundary.after == ceil(startByte), "Start boundary")
+        check(coordinates.endBoundary.before == floor(newEndByte) &&
+              coordinates.endBoundary.after == ceil(newEndByte), "End boundary")
+        check(coordinates.caretAfterEdit == ceil(newEndByte), "Caret after edit")
+        let expectedInserted = replacement.isEmpty
+            ? ceil(newEndByte)..<ceil(newEndByte) : floor(startByte)..<ceil(newEndByte)
+        check(coordinates.insertedRange == expectedInserted, "Inserted range")
+
+        for i in 0...old.count {
+            let before: Int
+            let after: Int
+            if i < requested.lowerBound {
+                before = floor(oldOffsets[i])
+                after = ceil(oldOffsets[i])
+            } else if i > requested.upperBound {
+                let offset = oldOffsets[i] - oldEndByte + newEndByte
+                before = floor(offset)
+                after = ceil(offset)
+            } else if requested.isEmpty {
+                before = floor(startByte)
+                after = ceil(newEndByte)
+            } else if i == requested.lowerBound {
+                before = floor(startByte)
+                after = ceil(startByte)
+            } else if i == requested.upperBound {
+                before = floor(newEndByte)
+                after = ceil(newEndByte)
+            } else {
+                before = floor(startByte)
+                after = ceil(newEndByte)
+            }
+            check(coordinates.adjustedIndex(i, affinity: .before) == before, "Before affinity")
+            check(coordinates.adjustedIndex(i, affinity: .after) == after, "After affinity")
+        }
+
+        // どの旧選択範囲も新しい文書の範囲外へ出ない。
+        for i in 0...old.count {
+            for j in i...old.count {
+                let selection = coordinates.adjustedSelection(i..<j)
+                check(selection.lowerBound >= 0 && selection.upperBound <= new.count,
+                      "Adjusted selection bounds")
+            }
+        }
+    }
+
     static func testEdit(_ storage: KTextStorage, observer: Observer,
                          source: String, range: Range<Int>, replacement: String,
                          expectedOld: Range<Int>? = nil, expectedNew: Range<Int>? = nil) throws {
@@ -135,10 +199,17 @@ struct KIndexedStorageTests {
         }
         let deleted = try lfCount(oldPart)
         let inserted = try lfCount(newPartIndexed)
-        check(storage.replaceString(in: range, with: replacement), "Edit")
+        let origin = ObjectIdentifier(observer)
+        guard let result = storage.replaceStringWithResult(in: range, with: replacement, origin: origin) else {
+            preconditionFailure("Edit")
+        }
         try verify(storage, source: expected)
+        try verifyCoordinates(result.coordinates, source: source, requested: range,
+                              replacement: replacement, target: expected)
         check(observer.infos.count == 1 && storage.parser.edits.count == 1, "One notification")
         let info = observer.infos[0]
+        check(info.origin == origin && result.origin == origin, "Edit origin")
+        check(info.coordinates.insertedRange == result.coordinates.insertedRange, "Returned edit coordinates")
         check(info.range == edit.oldRange && info.insertedCount == edit.newRange.count, "Notification edit range")
         check(info.deletedNewlineCount == deleted && info.insertedNewlineCount == inserted, "Notification LF counts")
         check(storage.parser.edits[0].0 == edit.oldRange && storage.parser.edits[0].1 == edit.newRange.count, "Parser edit")
@@ -226,6 +297,29 @@ struct KIndexedStorageTests {
         check(attr.attribute(key, at: lastOffset, effectiveRange: nil) as? String == "last", "Emoji boundary attribute")
         storage.parser.spans = []
 
+        // 境界の内部に入力位置が入る代表例。入力された部分と実変更範囲を分ける。
+        let combining = try KIndexedString("a")
+        let combiningEdit = try combining.replace(in: 1..<1, with: "\u{301}").coordinates
+        check(combiningEdit.insertedRange == 0..<1 && combiningEdit.caretAfterEdit == 1,
+              "Combining insertion does not advance beyond the cluster")
+        check(combiningEdit.adjustedSelection(0..<1) == 0..<1,
+              "Passive selection retains the merged preceding character")
+        let plain = try KIndexedString("ab")
+        let plainEdit = try plain.replace(in: 1..<1, with: "X").coordinates
+        check(plainEdit.insertedRange == 1..<2 && plainEdit.caretAfterEdit == 2, "Ordinary insertion")
+        check(plainEdit.adjustedSelection(0..<1) == 0..<1, "Selection before insert")
+        check(plainEdit.adjustedSelection(1..<2) == 2..<3, "Selection after insert")
+        let crlf = try KIndexedString("\rX\n")
+        let crlfEdit = try crlf.replace(in: 1..<2, with: "").coordinates
+        check(crlfEdit.insertedRange == 1..<1 && crlfEdit.caretAfterEdit == 1,
+              "Deletion joins CRLF, caret on valid boundary")
+        check(crlfEdit.adjustedSelection(0..<1) == 0..<1, "Selection before merged deletion")
+        check(crlfEdit.adjustedSelection(2..<3) == 0..<1, "Selection after merged deletion")
+        check(crlfEdit.adjustedSelection(1..<2) == 1..<1, "Deleted selection collapses")
+        try testEdit(storage, observer: observer, source: String(repeating: "🇦", count: 33),
+                     range: 0..<0, replacement: "🇧")
+        try testEdit(storage, observer: observer, source: "字", range: 0..<0, replacement: "\u{600}")
+
         // ランダムな編集位置を使って、毎回全文再分割した結果との一致とUndo/Redoを検証。
         var rng: UInt64 = 0x4B01
         func random(_ limit: Int) -> Int {
@@ -243,6 +337,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 4b indexed storage tests passed. (\(checks) checks)")
+        print("All Stage 5a indexed edit coordinate and storage tests passed. (\(checks) checks)")
     }
 }
