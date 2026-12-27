@@ -32,6 +32,10 @@ final class KSyntaxParserYaml: KSyntaxParser {
     // MARK: - Properties
 
     private var _lines: [KLineInfo] = []
+    private static let _spaceBytes = [FC.space, FC.tab]
+    private static let _outlineTargets = [FC.numeric, FC.colon, FC.doubleQuote, FC.singleQuote]
+    private static let _tokenTargets = _outlineTargets + [FC.ampersand, FC.asterisk, FC.exclamation]
+    private static let _nameBytes = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./!".utf8)
 
     // MARK: - Init
 
@@ -112,33 +116,6 @@ final class KSyntaxParserYaml: KSyntaxParser {
         // - Doc boundary: '---'
         // - Top-level key: indent == 0 の 'key:' のみ
         // - ブロックスカラー本文中は拾わない（| / > のみ endState 相当で追跡）
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
-        @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func computeIndent(lineStart: Int, lineEnd: Int) -> (indent: Int, firstNonWS: Int) {
-            var col = 0
-            var i = lineStart
-            while i < lineEnd {
-                let b = bytes[i]
-                if b == FC.space {
-                    col += 1
-                    i += 1
-                    continue
-                }
-                if b == FC.tab {
-                    col += 4
-                    i += 1
-                    continue
-                }
-                break
-            }
-            return (indent: col, firstNonWS: i)
-        }
-
         var items: [KOutlineItem] = []
         items.reserveCapacity(64)
 
@@ -156,7 +133,7 @@ final class KSyntaxParserYaml: KSyntaxParser {
             let end = lineRange.upperBound
             if start >= end { continue }
 
-            let (indent, firstNonWS) = computeIndent(lineStart: start, lineEnd: end)
+            let (indent, firstNonWS) = computeIndent(in: lineRange)
 
             // ---- block scalar 本文中の扱い
             if inBlockScalar {
@@ -183,12 +160,9 @@ final class KSyntaxParserYaml: KSyntaxParser {
 
             // ---- Doc boundary（--- のみ）
             if end - firstNonWS >= 3 {
-                let b0 = bytes[firstNonWS]
-                let b1 = bytes[firstNonWS + 1]
-                let b2 = bytes[firstNonWS + 2]
-                if b0 == FC.minus && b1 == FC.minus && b2 == FC.minus {
-                    let after = firstNonWS + 3
-                    if after == end || isSpaceOrTab(bytes[after]) {
+                let after = firstNonWS + 3
+                if storage.compare(firstNonWS..<after, with: "---") == 0 {
+                    if after == end || isSpaceOrTab(at: after) {
                         items.append(KOutlineItem(kind: .heading,
                                                   nameRange: firstNonWS..<after,
                                                   level: 0,
@@ -202,83 +176,39 @@ final class KSyntaxParserYaml: KSyntaxParser {
             if indent != 0 { continue }
 
             // "- key:" は拾わない（軽量仕様）
-            if bytes[firstNonWS] == FC.minus {
+            if storage.ascii(at: firstNonWS) == FC.minus {
                 continue
             }
 
             // 行内スキャン（クォート/コメントを避けて ':' を探す）
             let keyStart = firstNonWS
-            let headByte = bytes[keyStart]
+            let headByte = storage.ascii(at: keyStart)
             if headByte == FC.doubleQuote || headByte == FC.singleQuote || headByte == FC.question {
                 continue
             }
 
             var i = firstNonWS
-            var inDouble = false
-            var inSingle = false
-            var quoteStart = 0
             var commentStart: Int? = nil
             var keySep: Int? = nil
 
-            @inline(__always)
-            func isEscapedQuote(at index: Int, limit: Int) -> Bool {
-                if index <= limit { return false }
-                var backslashCount = 0
-                var j = index - 1
-                while j >= limit && bytes[j] == FC.backSlash {
-                    backslashCount += 1
-                    if j == 0 { break }
-                    j -= 1
-                }
-                return (backslashCount & 1) == 1
-            }
-
-            while i < end {
-                let b = bytes[i]
-
-                if inDouble {
-                    if b == FC.doubleQuote && !isEscapedQuote(at: i, limit: quoteStart) {
-                        inDouble = false
-                    }
-                    i += 1
-                    continue
-                }
-                if inSingle {
-                    if b == FC.singleQuote {
-                        if i + 1 < end && bytes[i + 1] == FC.singleQuote {
-                            i += 2
-                            continue
-                        }
-                        inSingle = false
-                    }
-                    i += 1
-                    continue
-                }
+            while i < end, let hit = storage.scan(in: i..<end, targets: Self._outlineTargets, escape: nil) {
+                i = hit.index
+                let b = hit.ascii
 
                 // comment start（直前が空白/行頭のみ）
-                if b == FC.numeric {
-                    if i == start || isSpaceOrTab(bytes[i - 1]) {
-                        commentStart = i
-                        break
-                    }
+                if b == FC.numeric, i == start || isSpaceOrTab(at: i - 1) {
+                    commentStart = i
+                    break
                 }
 
-                if b == FC.doubleQuote {
-                    quoteStart = i
-                    inDouble = true
-                    i += 1
-                    continue
-                }
-                if b == FC.singleQuote {
-                    quoteStart = i
-                    inSingle = true
-                    i += 1
+                if b == FC.doubleQuote || b == FC.singleQuote {
+                    i = quotedEnd(from: i, to: end, quote: b) ?? end
                     continue
                 }
 
                 if b == FC.colon {
                     let after = i + 1
-                    if after == end || isSpaceOrTab(bytes[after]) {
+                    if after == end || isSpaceOrTab(at: after) {
                         keySep = i
                         break
                     }
@@ -290,8 +220,7 @@ final class KSyntaxParserYaml: KSyntaxParser {
             guard let sep = keySep else { continue }
 
             // key の末尾空白を落とす
-            var keyEnd = sep
-            while keyEnd > keyStart && isSpaceOrTab(bytes[keyEnd - 1]) { keyEnd -= 1 }
+            let keyEnd = trimTrailingSpaces(in: keyStart..<sep)
             if keyStart >= keyEnd { continue }
 
             items.append(KOutlineItem(kind: .heading,
@@ -301,10 +230,9 @@ final class KSyntaxParserYaml: KSyntaxParser {
 
             // block scalar 開始（| / >）だけ追跡
             let scanEnd = commentStart ?? end
-            var j = sep + 1
-            while j < scanEnd && isSpaceOrTab(bytes[j]) { j += 1 }
+            let j = skipSpaces(in: (sep + 1)..<scanEnd)
             if j < scanEnd {
-                let c = bytes[j]
+                let c = storage.ascii(at: j)
                 if c == FC.pipe || c == FC.gt {
                     inBlockScalar = true
                     blockScalarBaseIndent = indent
@@ -350,9 +278,6 @@ final class KSyntaxParserYaml: KSyntaxParser {
     private func parseLine(lineRange: Range<Int>,
                            startState: KEndState,
                            emit: (Range<Int>, KFunctionalColor) -> Void) -> KEndState {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-
         let start = lineRange.lowerBound
         let end = lineRange.upperBound
         if start >= end {
@@ -360,32 +285,7 @@ final class KSyntaxParserYaml: KSyntaxParser {
             return startState
         }
 
-        @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        @inline(__always)
-        func computeIndent(lineStart: Int) -> (indent: Int, firstNonWS: Int) {
-            var col = 0
-            var i = lineStart
-            while i < end {
-                let b = bytes[i]
-                if b == FC.space {
-                    col += 1
-                    i += 1
-                    continue
-                }
-                if b == FC.tab {
-                    // YAML はTABインデント非推奨だが、表示上は 4 で近似する。
-                    col += 4
-                    i += 1
-                    continue
-                }
-                break
-            }
-            return (indent: col, firstNonWS: i)
-        }
-
-        let (indent, firstNonWS) = computeIndent(lineStart: start)
+        let (indent, firstNonWS) = computeIndent(in: lineRange)
 
         // ------------------------------------------------------------
         // 1) ブロックスカラー本文（| / >）
@@ -423,21 +323,12 @@ final class KSyntaxParserYaml: KSyntaxParser {
         // ドキュメント境界（--- / ...）
         var isDocBoundary = false
         if end - head >= 3 {
-            let b0 = bytes[head]
-            let b1 = bytes[head + 1]
-            let b2 = bytes[head + 2]
-
-            if b0 == FC.minus && b1 == FC.minus && b2 == FC.minus {
-                let after = head + 3
-                if after == end || isSpaceOrTab(bytes[after]) {
-                    emit(head..<after, .tag)
-                    isDocBoundary = true
-                    head = after
-                }
-            } else if b0 == FC.period && b1 == FC.period && b2 == FC.period {
-                let after = head + 3
-                if after == end || isSpaceOrTab(bytes[after]) {
-                    emit(head..<after, .tag)
+            let after = head + 3
+            let markerRange = head..<after
+            if after == end || isSpaceOrTab(at: after) {
+                if storage.compare(markerRange, with: "---") == 0 ||
+                    storage.compare(markerRange, with: "...") == 0 {
+                    emit(markerRange, .tag)
                     isDocBoundary = true
                     head = after
                 }
@@ -448,9 +339,9 @@ final class KSyntaxParserYaml: KSyntaxParser {
         var hasListMarker = false
         var valueStartAfterDash: Int? = nil
         if !isDocBoundary {
-            if bytes[head] == FC.minus {
+            if storage.ascii(at: head) == FC.minus {
                 let afterDash = head + 1
-                if afterDash == end || isSpaceOrTab(bytes[afterDash]) {
+                if afterDash == end || isSpaceOrTab(at: afterDash) {
                     emit(head..<afterDash, .keyword)
                     hasListMarker = true
                     valueStartAfterDash = afterDash
@@ -464,148 +355,56 @@ final class KSyntaxParserYaml: KSyntaxParser {
         // - それ以外は行頭（インデント後）
         var keyStart = firstNonWS
         if hasListMarker, let v = valueStartAfterDash {
-            var i = v
-            while i < end && isSpaceOrTab(bytes[i]) { i += 1 }
-            keyStart = i
+            keyStart = skipSpaces(in: v..<end)
         }
 
         // 行内スキャン状態
         var commentStart: Int? = nil
         var keySep: Int? = nil
-
         var i = firstNonWS
-        var inDouble = false
-        var inSingle = false
-        var quoteStart = 0
 
-        @inline(__always)
-        func isEscapedQuote(at index: Int, limit: Int) -> Bool {
-            // 直前の '\\' の連続数が奇数ならエスケープ扱い
-            if index <= limit { return false }
-            var backslashCount = 0
-            var j = index - 1
-            while j >= limit && bytes[j] == FC.backSlash {
-                backslashCount += 1
-                if j == 0 { break }
-                j -= 1
+        while i < end, let hit = storage.scan(in: i..<end, targets: Self._tokenTargets, escape: nil) {
+            i = hit.index
+            let b = hit.ascii
+
+            // コメント開始（クォート外、直前が空白/行頭の場合）。
+            if b == FC.numeric, i == start || isSpaceOrTab(at: i - 1) {
+                commentStart = i
+                break
             }
-            return (backslashCount & 1) == 1
-        }
 
-        @inline(__always)
-        func isYamlNameChar(_ b: UInt8) -> Bool {
-            // 軽量版：ASCII の識別子 + "-" "." "/"
-            if b.isIdentPartAZ09_ { return true }
-            if b == FC.minus || b == FC.period || b == FC.slash { return true }
-            return false
-        }
-
-        while i < end {
-            let b = bytes[i]
-
-            // ------------------------
-            // クォート内
-            // ------------------------
-            if inDouble {
-                if b == FC.doubleQuote && !isEscapedQuote(at: i, limit: quoteStart) {
-                    emit(quoteStart..<(i + 1), .string)
-                    inDouble = false
-                    i += 1
-                    continue
-                }
-                i += 1
+            // 行末までに閉じなければ行末までを文字列扱いとする。
+            if b == FC.doubleQuote || b == FC.singleQuote {
+                let next = quotedEnd(from: i, to: end, quote: b) ?? end
+                emit(i..<next, .string)
+                i = next
                 continue
             }
 
-            if inSingle {
-                if b == FC.singleQuote {
-                    // YAML の '' エスケープ（簡易）
-                    if i + 1 < end && bytes[i + 1] == FC.singleQuote {
-                        i += 2
-                        continue
-                    }
-                    emit(quoteStart..<(i + 1), .string)
-                    inSingle = false
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            }
-
-            // ------------------------
-            // コメント開始（クォート外）
-            // - "http://a#b" を誤爆しやすいので、直前が空白/行頭のときだけコメント扱い
-            // ------------------------
-            if b == FC.numeric {
-                if i == start || isSpaceOrTab(bytes[i - 1]) {
-                    commentStart = i
-                    break
+            // key separator（最初の ':' だけ。直後が空白/行末のときだけ採用）。
+            if keySep == nil && !isDocBoundary && i >= keyStart && b == FC.colon {
+                let after = i + 1
+                if after == end || isSpaceOrTab(at: after) {
+                    keySep = i
                 }
             }
 
-            // ------------------------
-            // クォート開始
-            // ------------------------
-            if b == FC.doubleQuote {
-                quoteStart = i
-                inDouble = true
-                i += 1
-                continue
-            }
-            if b == FC.singleQuote {
-                quoteStart = i
-                inSingle = true
-                i += 1
-                continue
-            }
-
-            // ------------------------
-            // key separator（最初の ':' だけ）
-            // - ':' の直後が空白/行末のときだけ採用（誤爆抑制）
-            // ------------------------
-            if keySep == nil && !isDocBoundary {
-                if i >= keyStart && b == FC.colon {
-                    let after = i + 1
-                    if after == end || isSpaceOrTab(bytes[after]) {
-                        keySep = i
-                        // 続行（タグ等も拾う）
-                    }
-                }
-            }
-
-            // ------------------------
             // anchor / alias / tag
-            // ------------------------
             if b == FC.ampersand || b == FC.asterisk || b == FC.exclamation {
                 let tokenStart = i
                 let role: KFunctionalColor = (b == FC.exclamation) ? .tag : .variable
 
+                // 従来どおり非ASCII文字も名前の一部として許容する。
                 i += 1
-                while i < end {
-                    let c = bytes[i]
-                    if isSpaceOrTab(c) { break }
-                    if c == FC.comma || c == FC.colon || c == FC.rightBracket || c == FC.rightBrace || c == FC.numeric { break }
-                    if !isYamlNameChar(c) && c != FC.exclamation { break } // !!str を許す
-                    i += 1
-                }
-
+                i = storage.skip(in: i..<end, allowed: Self._nameBytes, includeNonASCII: true,
+                                 direction: .forward)?.upperBound ?? i
                 if i > tokenStart + 1 {
                     emit(tokenStart..<i, role)
-                    continue
-                } else {
-                    // 記号単体は無視
-                    continue
                 }
+                continue
             }
 
             i += 1
-        }
-
-        // 行末でクォートが閉じなかった場合は行末までを文字列扱い
-        // （複数行クォートは追跡しない）
-        if inDouble || inSingle {
-            emit(quoteStart..<end, .string)
         }
 
         let scanEnd = commentStart ?? end
@@ -614,10 +413,9 @@ final class KSyntaxParserYaml: KSyntaxParser {
         if let sep = keySep {
             if keyStart < sep {
                 // 先頭がクォートの key は、文字列色に任せて key 色は付けない（重なり事故回避）
-                let headByte = bytes[keyStart]
+                let headByte = storage.ascii(at: keyStart)
                 if headByte != FC.doubleQuote && headByte != FC.singleQuote && headByte != FC.question {
-                    var keyEnd = sep
-                    while keyEnd > keyStart && isSpaceOrTab(bytes[keyEnd - 1]) { keyEnd -= 1 }
+                    let keyEnd = trimTrailingSpaces(in: keyStart..<sep)
                     if keyStart < keyEnd {
                         emit(keyStart..<keyEnd, .keyword)
                     }
@@ -635,10 +433,9 @@ final class KSyntaxParserYaml: KSyntaxParser {
             }
 
             if let v0 = valueStart {
-                var j = v0
-                while j < scanEnd && isSpaceOrTab(bytes[j]) { j += 1 }
+                let j = skipSpaces(in: v0..<scanEnd)
                 if j < scanEnd {
-                    let c = bytes[j]
+                    let c = storage.ascii(at: j)
                     if c == FC.pipe || c == FC.gt {
                         // indicator 自体を強調
                         emit(j..<(j + 1), .string)
@@ -654,5 +451,59 @@ final class KSyntaxParserYaml: KSyntaxParser {
         }
 
         return state
+    }
+
+    // MARK: - 走査ヘルパー
+
+    private func isSpaceOrTab(at index: Int) -> Bool {
+        let byte = storage.ascii(at: index)
+        return byte == FC.space || byte == FC.tab
+    }
+
+    private func computeIndent(in range: Range<Int>) -> (indent: Int, firstNonWS: Int) {
+        var col = 0
+        var i = range.lowerBound
+        while i < range.upperBound {
+            let byte = storage.ascii(at: i)
+            if byte == FC.space {
+                col += 1
+            } else if byte == FC.tab {
+                // YAMLはTABインデント非推奨だが、従来どおり表示上4で近似する。
+                col += 4
+            } else {
+                break
+            }
+            i += 1
+        }
+        return (col, i)
+    }
+
+    private func skipSpaces(in range: Range<Int>) -> Int {
+        storage.skip(in: range, allowed: Self._spaceBytes, includeNonASCII: false,
+                     direction: .forward)?.upperBound ?? range.lowerBound
+    }
+
+    private func trimTrailingSpaces(in range: Range<Int>) -> Int {
+        storage.skip(in: range, allowed: Self._spaceBytes, includeNonASCII: false,
+                     direction: .backward)?.lowerBound ?? range.upperBound
+    }
+
+    // 二重引用符ではバックスラッシュ、単一引用符では連続する単一引用符をエスケープとする。
+    private func quotedEnd(from index: Int, to end: Int, quote: UInt8) -> Int? {
+        var i = index + 1
+        if quote == FC.doubleQuote {
+            return storage.scan(in: i..<end, targets: [quote], escape: FC.backSlash)
+                .map { $0.index + 1 }
+        }
+
+        while i < end, let hit = storage.scan(in: i..<end, targets: [quote], escape: nil) {
+            let next = hit.index + 1
+            if next < end, storage.ascii(at: next) == quote {
+                i = next + 1
+            } else {
+                return next
+            }
+        }
+        return nil
     }
 }
