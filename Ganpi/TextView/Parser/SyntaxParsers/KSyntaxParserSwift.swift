@@ -23,9 +23,20 @@ final class KSyntaxParserSwift: KSyntaxParser {
     private var _knownLineCount: Int? = nil
     private var _dirtyRange: Range<Int>? = nil
 
-    private let _expressionPrefixWords: [[UInt8]] = [
+    private let _expressionPrefixWords = [
         "return", "throw", "yield", "case", "in", "try", "await"
-    ].map { Array($0.utf8) }
+    ]
+    private let _identifierBytes = Array(UInt8(0x41)...UInt8(0x5A))
+        + Array(UInt8(0x61)...UInt8(0x7A)) + Array(UInt8(0x30)...UInt8(0x39)) + [FC.underscore]
+    private let _spaceBytes = [FC.space, FC.tab]
+    private let _binaryDigitBytes: [UInt8] = [0x30, 0x31, FC.underscore]
+    private let _octalDigitBytes = Array(UInt8(0x30)...UInt8(0x37)) + [FC.underscore]
+    private let _decimalDigitBytes = Array(UInt8(0x30)...UInt8(0x39)) + [FC.underscore]
+    private let _hexDigitBytes = Array(UInt8(0x30)...UInt8(0x39))
+        + Array(UInt8(0x41)...UInt8(0x46)) + Array(UInt8(0x61)...UInt8(0x66)) + [FC.underscore]
+    // 従来どおり、キーワード辞書の照合対象はASCIIのみ。
+    private lazy var _keywordTexts = keywords.filter { $0.allSatisfy { $0 < 0x80 } }
+        .map { String(decoding: $0, as: UTF8.self) }
 
     init(storage: KTextStorageReadable) {
         super.init(storage: storage, type: .swift)
@@ -100,7 +111,6 @@ final class KSyntaxParserSwift: KSyntaxParser {
     }
 
     override func ensureUpToDate(for range: Range<Int>) {
-        let skeleton = storage.skeletonString
         let lineCount = storage.hardLineCount
         // 基底クラスの編集通知は補完にも使われる。Swift の行キャッシュは独立して管理する。
         _ = consumeRescanPlan(for: range)
@@ -112,9 +122,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
         _knownLineCount = lineCount
 
         let requestedIndex = min(range.isEmpty ? range.lowerBound : range.upperBound - 1,
-                                 skeleton.count)
+                                 storage.count)
         let requestedLine = storage.lineIndex(at: requestedIndex)
-        let bytes = skeleton.bytes
 
         if let dirty = _dirtyRange {
             var state: KEndState = dirty.lowerBound == 0
@@ -122,8 +131,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
             for line in dirty.lowerBound..<_lineStates.count {
                 let oldState = _lineStates[line]
-                state = parseLine(bytes: bytes,
-                                  lineRange: storage.lineRange(atLineIndex: line),
+                state = parseLine(lineRange: storage.lineRange(atLineIndex: line),
                                   startState: state,
                                   isFirstLine: line == 0,
                                   emit: nil)
@@ -139,8 +147,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
         if requestedLine >= _lineStates.count {
             var state: KEndState = _lineStates.last.flatMap { $0 } ?? []
             for line in _lineStates.count...requestedLine {
-                state = parseLine(bytes: bytes,
-                                  lineRange: storage.lineRange(atLineIndex: line),
+                state = parseLine(lineRange: storage.lineRange(atLineIndex: line),
                                   startState: state,
                                   isFirstLine: line == 0,
                                   emit: nil)
@@ -155,14 +162,12 @@ final class KSyntaxParserSwift: KSyntaxParser {
         guard !range.isEmpty else { return [] }
         ensureUpToDate(for: range)
 
-        let skeleton = storage.skeletonString
         let line = storage.lineIndex(at: range.lowerBound)
         let lineRange = storage.lineRange(atLineIndex: line)
         let state: KEndState = line == 0 ? [] : (_lineStates[line - 1] ?? [])
         var spans: [KAttributedSpan] = []
 
-        _ = parseLine(bytes: skeleton.bytes,
-                      lineRange: lineRange,
+        _ = parseLine(lineRange: lineRange,
                       startState: state,
                       isFirstLine: line == 0) { tokenRange, role in
             let lower = max(range.lowerBound, tokenRange.lowerBound)
@@ -176,8 +181,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
     // MARK: - 単語範囲と補完
 
-    // 単語範囲は skeleton の位置に合わせる。バッククォートは範囲に含めない。
-    private static func isWordPrefix(_ byte: UInt8) -> Bool {
+    // バッククォートは単語範囲に含めない。
+    private static func isWordPrefix(_ byte: UInt8?) -> Bool {
         byte == FC.at || byte == FC.numeric || byte == FC.dollar
     }
 
@@ -185,33 +190,65 @@ final class KSyntaxParserSwift: KSyntaxParser {
         prefix == FC.dollar ? byte.isIdentPartAZ09_ : byte.isIdentStartAZ_
     }
 
+    private func isNonASCII(at index: Int) -> Bool {
+        guard index >= 0, index < storage.count else { return false }
+        return storage.skip(in: index..<(index + 1), allowed: [],
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func isIdentifierStart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentStartAZ_ }
+        return isNonASCII(at: index)
+    }
+
+    private func isIdentifierPart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentPartAZ09_ }
+        return isNonASCII(at: index)
+    }
+
+    private func skipIdentifier(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _identifierBytes,
+                     includeNonASCII: true, direction: .forward)?.upperBound ?? start
+    }
+
+    private func skipASCII(from start: Int, to end: Int, allowed: [UInt8]) -> Int {
+        storage.skip(in: start..<end, allowed: allowed,
+                     includeNonASCII: false, direction: .forward)?.upperBound ?? start
+    }
+
+    private func matchesKeyword(in range: Range<Int>) -> Bool {
+        var lo = 0
+        var hi = _keywordTexts.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let order = storage.compare(range, with: _keywordTexts[mid]) else { return false }
+            if order == 0 { return true }
+            if order < 0 { hi = mid } else { lo = mid + 1 }
+        }
+        return false
+    }
+
     override func wordRange(at index: Int) -> Range<Int>? {
-        let bytes = storage.skeletonString.bytes
-        guard index >= 0, index <= bytes.count, !bytes.isEmpty else { return nil }
+        let count = storage.count
+        guard index >= 0, index <= count, count > 0 else { return nil }
 
         func containing(_ position: Int) -> Range<Int>? {
-            guard position >= 0, position < bytes.count else { return nil }
+            guard position >= 0, position < count else { return nil }
             var left = position
-            var right = position
-
-            if Self.isWordPrefix(bytes[position]) {
-                // 接頭辞の位置でも、直後に識別子があれば同じ範囲を返す。
-                right += 1
-            } else if bytes[position].isIdentPartAZ09_ {
-                while left > 0, bytes[left - 1].isIdentPartAZ09_ { left -= 1 }
-                if left > 0, Self.isWordPrefix(bytes[left - 1]) { left -= 1 }
-                right += 1
-            } else {
-                return nil
+            if !Self.isWordPrefix(storage.ascii(at: position)) {
+                guard isIdentifierPart(at: position) else { return nil }
+                left = storage.skip(in: 0..<position, allowed: _identifierBytes,
+                                    includeNonASCII: true, direction: .backward)?.lowerBound ?? position
+                if left > 0, Self.isWordPrefix(storage.ascii(at: left - 1)) { left -= 1 }
             }
 
-            let prefix = Self.isWordPrefix(bytes[left]) ? bytes[left] : nil
+            let byte = storage.ascii(at: left)
+            let prefix = Self.isWordPrefix(byte) ? byte : nil
             let coreStart = prefix == nil ? left : left + 1
-            guard coreStart < bytes.count,
-                  Self.isWordStart(bytes[coreStart], prefix: prefix) else { return nil }
-            right = max(right, coreStart + 1)
-            while right < bytes.count, bytes[right].isIdentPartAZ09_ { right += 1 }
-            return left..<right
+            guard coreStart < count,
+                  (prefix == FC.dollar ? isIdentifierPart(at: coreStart)
+                                       : isIdentifierStart(at: coreStart)) else { return nil }
+            return left..<skipIdentifier(from: coreStart + 1, to: count)
         }
 
         // 文字位置を優先し、単語の直後（文書末尾を含む）では直前を参照する。
@@ -348,7 +385,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
     ]
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        let count = storage.skeletonString.count
+        let count = storage.count
         guard count > 0 else { return [] }
         if let range, range.isEmpty { return [] }
         // 名前が複数行にまたがる場合も拾えるよう全文の構造を確定する。
@@ -382,8 +419,6 @@ final class KSyntaxParserSwift: KSyntaxParser {
     private func ensureStructure(through line: Int) {
         let targetBlock = line / _structureBlockSize
         guard targetBlock >= _structureBlocks.count else { return }
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
         let lineCount = storage.hardLineCount
         var state = _structureBlocks.last?.endState ?? KStructureState()
 
@@ -394,7 +429,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
             var items: [KOutlineItem] = []
             var changes: [KContextChange] = []
             for lineIndex in firstLine..<lastLine {
-                scanStructureLine(bytes: bytes, lineRange: storage.lineRange(atLineIndex: lineIndex),
+                scanStructureLine(lineRange: storage.lineRange(atLineIndex: lineIndex),
                                   isFirstLine: lineIndex == 0, state: &state,
                                   items: &items, changes: &changes)
             }
@@ -410,8 +445,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
         return KContext(outer: parent.outer, inner: declaration.nameRange)
     }
 
-    private func isStructureOperator(_ byte: UInt8) -> Bool {
-        // ASCII 演算子。Unicode 演算子は skeleton では識別子に近似される。
+    private func isStructureOperator(_ byte: UInt8?) -> Bool {
+        // ASCII 演算子。Unicode 演算子は従来どおり識別子に近似する。
         switch byte {
         case 0x2F, 0x3D, 0x2D, 0x2B, 0x21, 0x2A, 0x25, 0x3C, 0x3E,
              0x26, 0x7C, 0x5E, 0x7E, 0x3F, 0x2E: return true
@@ -419,25 +454,24 @@ final class KSyntaxParserSwift: KSyntaxParser {
         }
     }
 
-    private func markNameRange(bytes: [UInt8], comment: Range<Int>, line: Range<Int>) -> Range<Int>? {
-        guard bytes[line.lowerBound..<comment.lowerBound].allSatisfy({ isHorizontalSpace($0) }) else { return nil }
-        var start = comment.lowerBound + 2
-        var end = comment.upperBound
-        while start < end, isHorizontalSpace(bytes[start]) { start += 1 }
-        let prefix: [UInt8] = [77, 65, 82, 75, 58] // MARK:
-        guard prefix.count <= end - start,
-              bytes[start..<(start + prefix.count)].elementsEqual(prefix) else { return nil }
-        start += prefix.count
-        while start < end, isHorizontalSpace(bytes[start]) { start += 1 }
-        if start < end, bytes[start] == FC.minus {
-            start += 1
-            while start < end, isHorizontalSpace(bytes[start]) { start += 1 }
+    private func markNameRange(comment: Range<Int>, line: Range<Int>) -> Range<Int>? {
+        guard skipASCII(from: line.lowerBound, to: comment.lowerBound,
+                        allowed: _spaceBytes) == comment.lowerBound else { return nil }
+        var start = skipASCII(from: comment.lowerBound + 2, to: comment.upperBound,
+                              allowed: _spaceBytes)
+        let end = comment.upperBound
+        guard 5 <= end - start,
+              storage.compare(start..<(start + 5), with: "MARK:") == 0 else { return nil }
+        start = skipASCII(from: start + 5, to: end, allowed: _spaceBytes)
+        if start < end, storage.ascii(at: start) == FC.minus {
+            start = skipASCII(from: start + 1, to: end, allowed: _spaceBytes)
         }
-        while end > start, isHorizontalSpace(bytes[end - 1]) { end -= 1 }
-        return start < end ? start..<end : nil
+        let trimmedEnd = storage.skip(in: start..<end, allowed: _spaceBytes,
+                                      includeNonASCII: false, direction: .backward)?.lowerBound ?? end
+        return start < trimmedEnd ? start..<trimmedEnd : nil
     }
 
-    private func scanStructureLine(bytes: [UInt8], lineRange: Range<Int>, isFirstLine: Bool,
+    private func scanStructureLine(lineRange: Range<Int>, isFirstLine: Bool,
                                    state: inout KStructureState,
                                    items: inout [KOutlineItem], changes: inout [KContextChange]) {
         var firstCode = true
@@ -478,9 +512,9 @@ final class KSyntaxParserSwift: KSyntaxParser {
         }
 
         func wordText(_ range: Range<Int>) -> String? {
-            // skeleton の非ASCII文字によるキーワードへの誤一致を避ける。
-            guard range.count <= 20, let original = storage[range], Self.isASCII(original) else { return nil }
-            return String(decoding: bytes[range], as: UTF8.self)
+            guard range.count <= 20 else { return nil }
+            let word = storage.string(in: range)
+            return word.utf8.allSatisfy { $0 < 0x80 } ? word : nil
         }
 
         func isHeaderContinuation(_ token: KStructureToken, _ range: Range<Int>, _ word: String?) -> Bool {
@@ -488,7 +522,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 return true
             }
             if case .symbol = token {
-                switch bytes[range.lowerBound] {
+                switch storage.ascii(at: range.lowerBound) {
                 case FC.leftBrace, FC.leftParen, FC.colon, FC.comma, FC.minus,
                      FC.question, FC.exclamation, 0x3C, 0x3E, 0x26, FC.period: return true
                 default: break
@@ -500,9 +534,9 @@ final class KSyntaxParserSwift: KSyntaxParser {
         func tokenHandler(_ range: Range<Int>, _ token: KStructureToken) {
             guard !skipDirective else { return }
             let start = range.lowerBound
-            let byte = bytes[start]
+            let byte = storage.ascii(at: start)
             if case .lineComment = token {
-                if let name = markNameRange(bytes: bytes, comment: range, line: lineRange) {
+                if let name = markNameRange(comment: range, line: lineRange) {
                     items.append(KOutlineItem(kind: .heading, nameRange: name,
                                               level: state.level + 1, isSingleton: false))
                 }
@@ -663,8 +697,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
                     if state.prefixParenBase == nil { declarationStart = false; clearPrefix() }
                 }
                 if var pending = state.pending, pending.nameFinished {
-                    pending.continuesHeader = [FC.comma, FC.colon, FC.minus, FC.equals, 0x26, 0x3C].contains(byte)
-                        || (byte == 0x3E && start > lineRange.lowerBound && bytes[start - 1] == FC.minus)
+                    pending.continuesHeader = byte.map { [FC.comma, FC.colon, FC.minus, FC.equals, 0x26, 0x3C].contains($0) } == true
+                        || (byte == 0x3E && start > lineRange.lowerBound && storage.ascii(at: start - 1) == FC.minus)
                     state.pending = pending
                 }
                 return
@@ -709,7 +743,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
         }
 
         let lexical = state.lexical
-        let endState = parseLine(bytes: bytes, lineRange: lineRange,
+        let endState = parseLine(lineRange: lineRange,
                                  startState: lexical, isFirstLine: isFirstLine,
                                  emitsStructure: true, structureEmit: tokenHandler, emit: nil)
         state.lexical = endState
@@ -717,7 +751,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
         if state.pending?.needsExtensionComponent == true { state.pending?.needsExtensionComponent = false }
         finishName()
         // 本体に入っていない宣言の表示は、次の行まで無条件には持ち越さない。
-        if lineRange.upperBound < bytes.count {
+        if lineRange.upperBound < storage.count {
             show(state.context, at: lineRange.upperBound + 1)
         }
     }
@@ -725,9 +759,10 @@ final class KSyntaxParserSwift: KSyntaxParser {
     // MARK: - 数値リテラル
 
     // 符号は演算子として扱う。小数点・指数部は成立する場合だけ取り込む。
-    private func scanNumber(bytes: [UInt8], from start: Int, end: Int) -> Int {
+    private func scanNumber(from start: Int, end: Int) -> Int {
         @inline(__always)
-        func isDigit(_ byte: UInt8, radix: Int) -> Bool {
+        func isDigit(_ byte: UInt8?, radix: Int) -> Bool {
+            guard let byte else { return false }
             if byte >= 0x30, byte <= 0x39 { return Int(byte - 0x30) < radix }
             if radix == 16 {
                 return (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66)
@@ -736,26 +771,29 @@ final class KSyntaxParserSwift: KSyntaxParser {
         }
 
         func scanDigits(from index: Int, radix: Int) -> Int {
-            guard index < end, isDigit(bytes[index], radix: radix) else { return index }
-            var j = index + 1
-            while j < end, isDigit(bytes[j], radix: radix) || bytes[j] == FC.underscore {
-                j += 1
+            guard index < end, isDigit(storage.ascii(at: index), radix: radix) else { return index }
+            let allowed: [UInt8]
+            switch radix {
+            case 2: allowed = _binaryDigitBytes
+            case 8: allowed = _octalDigitBytes
+            case 16: allowed = _hexDigitBytes
+            default: allowed = _decimalDigitBytes
             }
-            return j
+            return skipASCII(from: index + 1, to: end, allowed: allowed)
         }
 
         func scanExponent(at index: Int, lower: UInt8, upper: UInt8) -> Int? {
-            guard index < end, bytes[index] == lower || bytes[index] == upper else { return nil }
+            guard index < end, storage.ascii(at: index) == lower || storage.ascii(at: index) == upper else { return nil }
             var j = index + 1
-            if j < end, bytes[j] == FC.plus || bytes[j] == FC.minus { j += 1 }
+            if j < end, storage.ascii(at: j) == FC.plus || storage.ascii(at: j) == FC.minus { j += 1 }
             let digitEnd = scanDigits(from: j, radix: 10)
             return digitEnd > j ? digitEnd : nil
         }
 
         // 2/8/16進数。未入力の数字を待つ編集中の接頭辞も着色する。
-        if bytes[start] == 0x30, start + 1 < end {
+        if storage.ascii(at: start) == 0x30, start + 1 < end {
             let radix: Int
-            switch bytes[start + 1] {
+            switch storage.ascii(at: start + 1) {
             case 0x62: radix = 2  // b
             case 0x6F: radix = 8  // o
             case 0x78: radix = 16 // x
@@ -768,7 +806,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
                 // 16進小数は p/P の指数部が必要。メンバーアクセスのドットと区別する。
                 var fractionEnd = integerEnd
-                if integerEnd + 1 < end, bytes[integerEnd] == FC.period {
+                if integerEnd + 1 < end, storage.ascii(at: integerEnd) == FC.period {
                     let scanned = scanDigits(from: integerEnd + 1, radix: 16)
                     if scanned > integerEnd + 1 { fractionEnd = scanned }
                 }
@@ -781,9 +819,9 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
         var i = scanDigits(from: start, radix: 10)
         // タプルの .0.1 のような連続メンバー参照を浮動小数点数としない。
-        let followsDot = start > 0 && bytes[start - 1] == FC.period
-            && (start < 2 || bytes[start - 2] != FC.period)
-        if !followsDot, i + 1 < end, bytes[i] == FC.period {
+        let followsDot = start > 0 && storage.ascii(at: start - 1) == FC.period
+            && (start < 2 || storage.ascii(at: start - 2) != FC.period)
+        if !followsDot, i + 1 < end, storage.ascii(at: i) == FC.period {
             let fractionEnd = scanDigits(from: i + 1, radix: 10)
             if fractionEnd > i + 1 { i = fractionEnd }
         }
@@ -796,22 +834,29 @@ final class KSyntaxParserSwift: KSyntaxParser {
     // MARK: - 正規表現リテラル
 
     @inline(__always)
-    private func isHorizontalSpace(_ byte: UInt8) -> Bool {
+    private func isHorizontalSpace(_ byte: UInt8?) -> Bool {
         byte == FC.space || byte == FC.tab
     }
 
     // 通常の /.../ は式の開始位置だけで試す。
     // 正規表現の文法そのものは検証せず、除算との識別に必要な条件に絞る。
-    private func scanBareRegex(bytes: [UInt8], from start: Int, end: Int) -> Int? {
-        guard start + 1 < end, !isHorizontalSpace(bytes[start + 1]),
-              bytes[start + 1] != FC.slash, bytes[start + 1] != FC.asterisk else { return nil }
+    private func scanBareRegex(from start: Int, end: Int) -> Int? {
+        guard start + 1 < end, !isHorizontalSpace(storage.ascii(at: start + 1)),
+              storage.ascii(at: start + 1) != FC.slash, storage.ascii(at: start + 1) != FC.asterisk else { return nil }
 
         var i = start + 1
         var classDepth = 0
         var parenDepth = 0
         var trailingUnescapedSpace = false
         while i < end {
-            let byte = bytes[i]
+            // 通常文字はまとめて飛ばし、括弧・空白・エスケープだけ確認する。
+            guard let hit = storage.scan(in: i..<end,
+                                         targets: [FC.backSlash, FC.slash, FC.leftBracket, FC.rightBracket,
+                                                   FC.leftParen, FC.rightParen, FC.space, FC.tab],
+                                         escape: nil) else { return nil }
+            if hit.index > i { trailingUnescapedSpace = false }
+            i = hit.index
+            let byte = hit.ascii
             if byte == FC.backSlash {
                 guard i + 1 < end else { return nil }
                 i += 2
@@ -823,7 +868,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 guard classDepth == 0, parenDepth == 0,
                       !trailingUnescapedSpace else { return nil }
                 // 閉じ / に識別子が直結する場合は独自演算子の可能性を優先する。
-                if i + 1 < end, bytes[i + 1].isIdentPartAZ09_ { return nil }
+                if i + 1 < end, isIdentifierPart(at: i + 1) { return nil }
                 return i + 1
             }
             if byte == FC.leftBracket {
@@ -845,20 +890,14 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
     // 拡張デリミタ形式では # の個数まで一致する /# が終端。
     // 文字クラス内でもデリミタの規則は変わらない。\ は通常の正規表現エスケープ。
-    private func scanExtendedRegex(bytes: [UInt8], from start: Int,
-                                   end: Int, hashCount: Int) -> Int? {
+    private func scanExtendedRegex(from start: Int, end: Int, hashCount: Int) -> Int? {
         var i = start
-        while i < end {
-            if bytes[i] == FC.backSlash {
-                i = min(end, i + 2)
-                continue
+        while let hit = storage.scan(in: i..<end, targets: [FC.slash], escape: FC.backSlash) {
+            i = hit.index + 1
+            if hashCount <= end - i,
+               skipASCII(from: i, to: i + hashCount, allowed: [FC.numeric]) == i + hashCount {
+                return i + hashCount
             }
-            if bytes[i] == FC.slash, hashCount <= end - i - 1 {
-                var j = i + 1
-                while j < i + 1 + hashCount, bytes[j] == FC.numeric { j += 1 }
-                if j == i + 1 + hashCount { return j }
-            }
-            i += 1
         }
         return nil
     }
@@ -867,8 +906,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
     // 状態更新と着色で同じ解析処理を使用する。
     // 文字列補間の区切りは文字列色、補間式内部は通常コードと同じ色を使用する。
-    private func parseLine(bytes: [UInt8],
-                           lineRange: Range<Int>,
+    private func parseLine(lineRange: Range<Int>,
                            startState: KEndState,
                            isFirstLine: Bool,
                            emitsStructure: Bool = false,
@@ -904,17 +942,13 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
         @inline(__always)
         func has(_ byte: UInt8, at index: Int) -> Bool {
-            index < end && bytes[index] == byte
+            index < end && storage.ascii(at: index) == byte
         }
 
         func matchingHashes(at index: Int, count: Int) -> Bool {
             guard count <= end - index else { return false }
-            var j = index
-            while j < index + count {
-                if bytes[j] != FC.numeric { return false }
-                j += 1
-            }
-            return true
+            if count == 0 { return true }
+            return skipASCII(from: index, to: index + count, allowed: [FC.numeric]) == index + count
         }
 
         func quoteCount(at index: Int) -> Int {
@@ -924,16 +958,19 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
         while i < end {
             let start = i
-            let b = bytes[i]
+            let b = storage.ascii(at: i)
 
             switch state.last {
             case .blockComment(let initialDepth):
                 var depth = initialDepth
                 while i < end {
-                    if has(FC.slash, at: i), has(FC.asterisk, at: i + 1) {
+                    guard let hit = storage.scan(in: i..<end, targets: [FC.slash, FC.asterisk],
+                                                 escape: nil) else { i = end; break }
+                    i = hit.index
+                    if hit.ascii == FC.slash, has(FC.asterisk, at: i + 1) {
                         depth += 1
                         i += 2
-                    } else if has(FC.asterisk, at: i), has(FC.slash, at: i + 1) {
+                    } else if hit.ascii == FC.asterisk, has(FC.slash, at: i + 1) {
                         depth -= 1
                         i += 2
                         if depth == 0 { break }
@@ -949,8 +986,11 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 let delimiterLength = multiline ? 3 : 1
                 var emitted = false
                 while i < end {
+                    guard let hit = storage.scan(in: i..<end, targets: [FC.backSlash, FC.doubleQuote],
+                                                 escape: nil) else { i = end; break }
+                    i = hit.index
                     // エスケープと補間は、開きデリミタと同じ数の # を要求する。
-                    if bytes[i] == FC.backSlash, matchingHashes(at: i + 1, count: hashCount) {
+                    if hit.ascii == FC.backSlash, matchingHashes(at: i + 1, count: hashCount) {
                         let escaped = i + 1 + hashCount
                         if has(FC.leftParen, at: escaped) {
                             i = escaped + 1
@@ -966,7 +1006,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                     }
 
                     // 複数行文字列では単独・2連続の引用符は終端ではない。
-                    if bytes[i] == FC.doubleQuote,
+                    if hit.ascii == FC.doubleQuote,
                        (!multiline || quoteCount(at: i) == 3),
                        delimiterLength <= end - i,
                        matchingHashes(at: i + delimiterLength, count: hashCount) {
@@ -983,8 +1023,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
             case .multilineRegex(let hashCount):
                 // 複数行形式の終端は行頭の空白に続く /#。後続コードは通常解析に戻す。
-                var delimiter = i
-                while delimiter < end, isHorizontalSpace(bytes[delimiter]) { delimiter += 1 }
+                let delimiter = skipASCII(from: i, to: end, allowed: _spaceBytes)
                 if has(FC.slash, at: delimiter),
                    matchingHashes(at: delimiter + 1, count: hashCount) {
                     i = delimiter + 1 + hashCount
@@ -1022,10 +1061,11 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 // 通常形式の正規表現。コメントの判定より後に行う。
                 if b == FC.slash, expectsExpression {
                     // 演算子に直結する / は独自演算子の可能性があるので認識しない。
-                    let separated = i == lineRange.lowerBound || isHorizontalSpace(bytes[i - 1])
-                        || [FC.leftParen, FC.leftBracket, FC.leftBrace, FC.comma,
-                            FC.colon, FC.semicolon].contains(bytes[i - 1])
-                    if separated, let regexEnd = scanBareRegex(bytes: bytes, from: i, end: end) {
+                    let previous = storage.ascii(at: i - 1)
+                    let separated = i == lineRange.lowerBound || isHorizontalSpace(previous)
+                        || previous.map { [FC.leftParen, FC.leftBracket, FC.leftBrace, FC.comma,
+                                           FC.colon, FC.semicolon].contains($0) } == true
+                    if separated, let regexEnd = scanBareRegex(from: i, end: end) {
                         i = regexEnd
                         if outerCode { structureEmit(start..<i, .literal) }
                         paint(start..<i, role: .string)
@@ -1036,8 +1076,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
                 // バッククォート付き識別子内の記号は構文として扱わない。
                 if b == FC.backtick {
-                    i += 1
-                    while i < end, bytes[i] != FC.backtick { i += 1 }
+                    i = storage.scan(in: (i + 1)..<end, targets: [FC.backtick], escape: nil)?.index ?? end
                     let closed = i < end
                     if closed { i += 1 }
                     if outerCode {
@@ -1050,23 +1089,20 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
                 // 通常・拡張デリミタ付きの文字列・正規表現の開始。
                 if b == FC.doubleQuote || b == FC.numeric {
-                    var quoteIndex = i
-                    while quoteIndex < end, bytes[quoteIndex] == FC.numeric { quoteIndex += 1 }
+                    let quoteIndex = b == FC.numeric
+                        ? skipASCII(from: i, to: end, allowed: [FC.numeric]) : i
                     // #/.../# には演算子との曖昧さがない。
                     if quoteIndex > start, has(FC.slash, at: quoteIndex) {
                         let hashCount = quoteIndex - start
                         let bodyStart = quoteIndex + 1
-                        var firstNonSpace = bodyStart
-                        while firstNonSpace < end, isHorizontalSpace(bytes[firstNonSpace]) {
-                            firstNonSpace += 1
-                        }
+                        let firstNonSpace = skipASCII(from: bodyStart, to: end, allowed: _spaceBytes)
                         if firstNonSpace == end {
                             // 開きデリミタだけの行は複数行形式。入力途中でも状態を保持する。
                             i = end
                             state.append(.multilineRegex(hashCount: hashCount))
                         } else {
                             // 単一行形式の閉じ忘れを後続行へ持ち越さない。
-                            i = scanExtendedRegex(bytes: bytes, from: bodyStart,
+                            i = scanExtendedRegex(from: bodyStart,
                                                   end: end, hashCount: hashCount) ?? end
                         }
                         if outerCode { structureEmit(start..<i, .literal) }
@@ -1086,9 +1122,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
                     // #identifier はディレクティブ・マクロとして扱う。
                     // # が複数続く場合は、拡張デリミタ入力途中とみなす。
                     if quoteIndex == start + 1, quoteIndex < end,
-                       bytes[quoteIndex].isIdentStartAZ_ {
-                        i = quoteIndex + 1
-                        while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                       isIdentifierStart(at: quoteIndex) {
+                        i = skipIdentifier(from: quoteIndex + 1, to: end)
                         if outerCode { structureEmit(start..<i, .directive) }
                         paint(start..<i, role: .tag)
                     } else {
@@ -1103,9 +1138,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
 
                 // 属性・暗黙の引数・プロパティラッパーの射影。
                 if (b == FC.at || b == FC.dollar), i + 1 < end,
-                   (b == FC.at ? bytes[i + 1].isIdentStartAZ_ : bytes[i + 1].isIdentPartAZ09_) {
-                    i += 2
-                    while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                   (b == FC.at ? isIdentifierStart(at: i + 1) : isIdentifierPart(at: i + 1)) {
+                    i = skipIdentifier(from: i + 2, to: end)
                     if outerCode { structureEmit(start..<i, b == FC.at ? .attribute : .literal) }
                     paint(start..<i, role: b == FC.at ? .keyword : .variable)
                     expectsExpression = false
@@ -1113,8 +1147,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 }
 
                 // 数値は識別子とは独立に走査する。符号・範囲演算子は通常色。
-                if b.isAsciiDigit {
-                    i = scanNumber(bytes: bytes, from: i, end: end)
+                if b?.isAsciiDigit == true {
+                    i = scanNumber(from: i, end: end)
                     if outerCode { structureEmit(start..<i, .literal) }
                     paint(start..<i, role: .number)
                     expectsExpression = false
@@ -1122,25 +1156,16 @@ final class KSyntaxParserSwift: KSyntaxParser {
                 }
 
                 // 予約語・文脈依存キーワードは辞書で判定する。
-                if b.isIdentStartAZ_ {
-                    i += 1
-                    while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                if b?.isIdentStartAZ_ == true || (b == nil && isNonASCII(at: i)) {
+                    i = skipIdentifier(from: i + 1, to: end)
                     let wordRange = start..<i
                     if outerCode { structureEmit(wordRange, .word) }
                     // これらのキーワードの直後は式の開始を許す。
                     // ASCII の照合で、辞書の有無や着色の有無には依存しない。
                     expectsExpression = (2...6).contains(wordRange.count)
-                        && _expressionPrefixWords.contains { bytes[wordRange].elementsEqual($0) }
-                        && (storage[wordRange]?.allSatisfy { ch in
-                            ch.unicodeScalars.count == 1 && (ch.unicodeScalars.first?.value ?? 128) < 128
-                        } ?? false)
+                        && _expressionPrefixWords.contains { storage.compare(wordRange, with: $0) == 0 }
                     // 状態走査時は辞書検索は不要。補間内でも同じ字句判定を行う。
-                    if emit != nil,
-                       storage.skeletonString.matches(words: keywords, in: wordRange),
-                       let original = storage[wordRange],
-                       original.allSatisfy({ ch in
-                           ch.unicodeScalars.count == 1 && (ch.unicodeScalars.first?.value ?? 128) < 128
-                       }) {
+                    if emit != nil, matchesKeyword(in: wordRange) {
                         paint(wordRange, role: .keyword)
                     } else {
                         paint(wordRange)
@@ -1170,7 +1195,7 @@ final class KSyntaxParserSwift: KSyntaxParser {
                         expectsExpression = true
                     case FC.question:
                         // 三項演算子の ? と Optional の ? を保守的に区別する。
-                        expectsExpression = i > lineRange.lowerBound && isHorizontalSpace(bytes[i - 1])
+                        expectsExpression = i > lineRange.lowerBound && isHorizontalSpace(storage.ascii(at: i - 1))
                     default:
                         expectsExpression = false
                     }
