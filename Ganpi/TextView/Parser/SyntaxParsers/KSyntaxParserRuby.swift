@@ -12,16 +12,34 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
     // MARK: - Types
 
+    private struct KTextToken: Equatable {
+        let bytes: [UInt8]
+        let length: Int
+
+        var text: String { String(decoding: bytes, as: UTF8.self) }
+    }
+
+    private enum KDelimiter: Equatable {
+        case ascii(UInt8)
+        case text(KTextToken)
+    }
+
+    private enum KSkipResult {
+        case found(next: Int)
+        case stopped(at: Int)
+        case notFound
+    }
+
     private enum KEndState: Equatable {
         case neutral
         case afterEnd
         case inMultiComment
-        case inHeredoc(label: [UInt8], allowIndent: Bool)
+        case inHeredoc(label: KTextToken, allowIndent: Bool)
         case inDoubleQuote
         case inSingleQuote
         case inRegexSlash(inClass: Int)
-        case inRegexPercent(close: UInt8, allowNesting: Bool, depth: Int)
-        case inPercentLiteral(close: UInt8, allowNesting: Bool, depth: Int)
+        case inRegexPercent(close: KDelimiter, allowNesting: Bool, depth: Int)
+        case inPercentLiteral(close: KDelimiter, allowNesting: Bool, depth: Int)
     }
 
 
@@ -33,27 +51,37 @@ final class KSyntaxParserRuby: KSyntaxParser {
     // MARK: - Properties
 
     private var _lines: [KLineInfo] = []
+    private let _identifierBytes = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
+    private let _constNameBytes = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:".utf8)
+    private let _alphaBytes = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
+    private let _lowercaseBytes = Array("abcdefghijklmnopqrstuvwxyz".utf8)
+    private let _spaceBytes = [FC.space, FC.tab]
+    private let _decimalDigits = Array("0123456789".utf8)
+    private let _numberBytes = Array("0123456789_".utf8)
+    private let _heredocLabelBytes = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
+    private let _syntaxMarkers = [FC.numeric, FC.percent, FC.doubleQuote, FC.singleQuote, FC.slash, FC.lt]
+    private lazy var _keywordTexts = keywords.map { String(decoding: $0, as: UTF8.self) }
 
-    private let _commentBeginBytes = Array("=begin".utf8)
-    private let _commentEndBytes   = Array("=end".utf8)
-    private let _endDirectiveBytes = Array("__END__".utf8)
+    private let _commentBegin = "=begin"
+    private let _commentEnd = "=end"
+    private let _endDirective = "__END__"
     
-    private let _regexStartKeywordBytes: [[UInt8]] = [
-        Array("and".utf8),
-        Array("case".utf8),
-        Array("do".utf8),
-        Array("elsif".utf8),
-        Array("if".utf8),
-        Array("in".utf8),
-        Array("not".utf8),
-        Array("or".utf8),
-        Array("raise".utf8),
-        Array("return".utf8),
-        Array("then".utf8),
-        Array("unless".utf8),
-        Array("until".utf8),
-        Array("when".utf8),
-        Array("while".utf8),
+    private let _regexStartKeywords: [String] = [
+        "and",
+        "case",
+        "do",
+        "elsif",
+        "if",
+        "in",
+        "not",
+        "or",
+        "raise",
+        "return",
+        "then",
+        "unless",
+        "until",
+        "when",
+        "while",
     ]
     
     // percent literal type bytes
@@ -114,68 +142,30 @@ final class KSyntaxParserRuby: KSyntaxParser {
     }
 
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let n = skeleton.count
+        let n = storage.count
+        guard index >= 0, index <= n, n > 0 else { return nil }
 
-        if index < 0 || index > n { return nil }
-        if n == 0 { return nil }
-
-        func isSuffix(_ b: UInt8) -> Bool {
-            b == FC.question || b == FC.exclamation || b == FC.equals
-        }
-
-        // 1) カーソル位置（index）または直前（index-1）が「単語に触れている」か判定
         var p: Int? = nil
-
-        if index < n {
-            let b = skeleton[index]
-            if b.isIdentPartAZ09_ || isSuffix(b) {
-                p = index
-            }
+        if index < n, isIdentifierPart(at: index) || isSuffix(storage.ascii(at: index)) {
+            p = index
         }
-
-        if p == nil, index > 0 {
-            let b = skeleton[index - 1]
-            if b.isIdentPartAZ09_ || isSuffix(b) {
-                p = index - 1
-            }
+        if p == nil, index > 0,
+           isIdentifierPart(at: index - 1) || isSuffix(storage.ascii(at: index - 1)) {
+            p = index - 1
         }
-
         guard let pos = p else { return nil }
 
-        // 2) pos が suffix の場合：直前が識別子本体でなければ単語ではない
         var corePos = pos
-        if isSuffix(skeleton[pos]) {
-            if pos == 0 { return nil }
-            let prev = skeleton[pos - 1]
-            if !prev.isIdentPartAZ09_ { return nil }
+        if isSuffix(storage.ascii(at: pos)) {
+            guard pos > 0, isIdentifierPart(at: pos - 1) else { return nil }
             corePos = pos - 1
         }
 
-        // 3) 左へ：識別子本体（[A-Za-z0-9_]）を伸ばす
-        var left = corePos
-        while left > 0 {
-            let b = skeleton[left - 1]
-            if !b.isIdentPartAZ09_ { break }
-            left -= 1
-        }
-
-        // 先頭は [A-Za-z_] 必須
-        if !skeleton[left].isIdentStartAZ_ { return nil }
-
-        // 4) 右へ：識別子本体を伸ばす
-        var right = corePos + 1
-        while right < n {
-            let b = skeleton[right]
-            if !b.isIdentPartAZ09_ { break }
-            right += 1
-        }
-
-        // 5) 末尾に限り ? / ! / = を 0〜1 個だけ許す
-        if right < n, isSuffix(skeleton[right]) {
-            right += 1
-        }
-
+        let left = storage.skip(in: 0..<corePos, allowed: _identifierBytes,
+                                includeNonASCII: true, direction: .backward)?.lowerBound ?? corePos
+        guard isIdentifierStart(at: left) else { return nil }
+        var right = skipIdentifier(from: corePos + 1, to: n)
+        if right < n, isSuffix(storage.ascii(at: right)) { right += 1 }
         return left..<right
     }
 
@@ -184,7 +174,6 @@ final class KSyntaxParserRuby: KSyntaxParser {
         ensureUpToDate(for: range)
         if range.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
         let lineIndex = storage.lineIndex(at: range.lowerBound)
 
         if lineIndex < 0 || lineIndex >= _lines.count { return [] }
@@ -200,14 +189,14 @@ final class KSyntaxParserRuby: KSyntaxParser {
         // - "=begin" は neutral のときだけコメント色（文字列/正規表現/heredoc 内では無視）
         // - "=end"   は multi comment 中（前行 endState が inMultiComment）のときだけコメント色
         if startState == .neutral {
-            if isLineHeadDirective(lineRange: lineRange, directiveBytes: _commentBeginBytes) {
+            if isLineHeadDirective(lineRange: lineRange, directive: _commentBegin) {
                 return [makeSpan(range: paintRange, role: .comment)]
             }
-            if isLineHeadDirective(lineRange: lineRange, directiveBytes: _endDirectiveBytes) {
+            if isLineHeadDirective(lineRange: lineRange, directive: _endDirective) {
                 return [makeSpan(range: paintRange, role: .comment)]
             }
         }
-        if isLineHeadDirective(lineRange: lineRange, directiveBytes: _commentEndBytes) {
+        if isLineHeadDirective(lineRange: lineRange, directive: _commentEnd) {
             if startState == .inMultiComment {
                 return [makeSpan(range: paintRange, role: .comment)]
             }
@@ -226,11 +215,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             
         case .inDoubleQuote:
             // 行頭から閉じ " まで（無ければ行末まで）
-            switch skeleton.scan(in: lineRange, targets: [FC.doubleQuote], escape: FC.backSlash) {
-            case .notFound:
-                return [makeSpan(range: paintRange, role: .string)]
-
-            case .hit(let closeIndex, _):
+            if let closeIndex = storage.scan(in: lineRange, targets: [FC.doubleQuote], escape: FC.backSlash)?.index {
                 var spans: [KAttributedSpan] = []
 
                 // 行頭〜閉じ"（閉じ自身を含む）
@@ -260,14 +245,11 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
                 return spans
             }
+            return [makeSpan(range: paintRange, role: .string)]
 
         case .inSingleQuote:
             // 行頭から閉じ ' まで（無ければ行末まで）
-            switch skeleton.scan(in: lineRange, targets: [FC.singleQuote], escape: FC.backSlash) {
-            case .notFound:
-                return [makeSpan(range: paintRange, role: .string)]
-
-            case .hit(let closeIndex, _):
+            if let closeIndex = storage.scan(in: lineRange, targets: [FC.singleQuote], escape: FC.backSlash)?.index {
                 var spans: [KAttributedSpan] = []
 
                 // 行頭〜閉じ'（閉じ自身を含む）
@@ -297,6 +279,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
                 return spans
             }
+            return [makeSpan(range: paintRange, role: .string)]
             
         case .inRegexSlash(let inClass):
             let r = scanRegexBodyInLine(startIndex: lineRange.lowerBound, in: lineRange, inClass: inClass)
@@ -428,58 +411,29 @@ final class KSyntaxParserRuby: KSyntaxParser {
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {     // range is ignored for now.
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return [] }
 
         let newlineIndices = storage.newlineIndices
 
-        let classBytes = Array("class".utf8)
-        let moduleBytes = Array("module".utf8)
-        let defBytes = Array("def".utf8)
+        let classToken = "class"
+        let moduleToken = "module"
+        let defToken = "def"
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(128)
 
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func skipSpaces(_ i: inout Int, _ end: Int) {
-            while i < end && isSpaceOrTab(bytes[i]) { i += 1 }
-        }
-
-        func matchBytes(_ target: [UInt8], at index: Int, end: Int) -> Bool {
-            let m = target.count
-            if index + m > end { return false }
-            var k = 0
-            while k < m {
-                if bytes[index + k] != target[k] { return false }
-                k += 1
-            }
-            return true
-        }
-
         func isKeywordBoundary(_ index: Int, end: Int) -> Bool {
             if index >= end { return true }
-            let b = bytes[index]
+            let b = storage.ascii(at: index)
             return isSpaceOrTab(b)
         }
 
         func parseConstLikeName(start: Int, end: Int) -> Range<Int>? {
-            var i = start
-            if i >= end { return nil }
-
-            // Ruby const/module name: Foo / Foo::Bar / Foo_Bar99
-            while i < end {
-                let b = bytes[i]
-                if b.isIdentPartAZ09_ || b == FC.colon {
-                    i += 1
-                    continue
-                }
-                break
-            }
-            if i == start { return nil }
-            return start..<i
+            let range = storage.skip(in: start..<end, allowed: _constNameBytes,
+                                     includeNonASCII: true, direction: .forward)
+            guard let range, !range.isEmpty else { return nil }
+            return range
         }
 
         func parseMethodName(start: Int, end: Int) -> Range<Int>? {
@@ -487,22 +441,21 @@ final class KSyntaxParserRuby: KSyntaxParser {
             if i >= end { return nil }
 
             // special: [] / []=
-            if bytes[i] == FC.leftBracket {
+            if storage.ascii(at: i) == FC.leftBracket {
                 i += 1
-                if i < end && bytes[i] == FC.rightBracket {
+                if i < end && storage.ascii(at: i) == FC.rightBracket {
                     i += 1
-                    if i < end && bytes[i] == FC.equals { i += 1 }
+                    if i < end && storage.ascii(at: i) == FC.equals { i += 1 }
                     return start..<i
                 }
                 return nil
             }
 
             // regular: [A-Za-z_][A-Za-z0-9_]*[?!=]?
-            if !bytes[i].isIdentStartAZ_ { return nil }
-            i += 1
-            while i < end && bytes[i].isIdentPartAZ09_ { i += 1 }
+            if !isIdentifierStart(at: i) { return nil }
+            i = skipIdentifier(from: i + 1, to: end)
             if i < end {
-                let b = bytes[i]
+                let b = storage.ascii(at: i)
                 if b == FC.question || b == FC.exclamation || b == FC.equals { i += 1 }
             }
             return start..<i
@@ -514,15 +467,15 @@ final class KSyntaxParserRuby: KSyntaxParser {
             if i >= end { return (nil, false) }
 
             // def self.foo / def self::foo
-            let selfBytes = Array("self".utf8)
-            if matchBytes(selfBytes, at: i, end: end) {
-                var p = i + selfBytes.count
-                if p < end && bytes[p] == FC.period {
+            let selfToken = "self"
+            if matchesToken(selfToken, at: i, end: end) {
+                var p = i + selfToken.count
+                if p < end && storage.ascii(at: p) == FC.period {
                     p += 1
                     let r = parseMethodName(start: p, end: end)
                     return (r, true)
                 }
-                if p + 1 < end && bytes[p] == FC.colon && bytes[p + 1] == FC.colon {
+                if p + 1 < end && storage.ascii(at: p) == FC.colon && storage.ascii(at: p + 1) == FC.colon {
                     p += 2
                     let r = parseMethodName(start: p, end: end)
                     return (r, true)
@@ -532,15 +485,15 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // def Klass.foo / def Klass::foo (rough detection)
-            if bytes[i].isAsciiUpper {
+            if storage.ascii(at: i)?.isAsciiUpper == true {
                 if let ownerRange = parseConstLikeName(start: i, end: end) {
                     var p = ownerRange.upperBound
-                    if p < end && bytes[p] == FC.period {
+                    if p < end && storage.ascii(at: p) == FC.period {
                         p += 1
                         let r = parseMethodName(start: p, end: end)
                         return (r, true)
                     }
-                    if p + 1 < end && bytes[p] == FC.colon && bytes[p + 1] == FC.colon {
+                    if p + 1 < end && storage.ascii(at: p) == FC.colon && storage.ascii(at: p + 1) == FC.colon {
                         p += 2
                         let r = parseMethodName(start: p, end: end)
                         return (r, true)
@@ -562,16 +515,16 @@ final class KSyntaxParserRuby: KSyntaxParser {
             if i >= end { return true }
 
             // comment line
-            if bytes[i] == FC.numeric { return true }
+            if storage.ascii(at: i) == FC.numeric { return true }
 
             // __END__ directive (line-head)
-            if matchBytes(_endDirectiveBytes, at: i, end: end), isKeywordBoundary(i + _endDirectiveBytes.count, end: end) {
+            if matchesToken(_endDirective, at: i, end: end), isKeywordBoundary(i + _endDirective.count, end: end) {
                 return false
             }
 
             // class
-            if matchBytes(classBytes, at: i, end: end), isKeywordBoundary(i + classBytes.count, end: end) {
-                var p = i + classBytes.count
+            if matchesToken(classToken, at: i, end: end), isKeywordBoundary(i + classToken.count, end: end) {
+                var p = i + classToken.count
                 skipSpaces(&p, end)
 
                 if let nameRange = parseConstLikeName(start: p, end: end) {
@@ -581,8 +534,8 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // module
-            if matchBytes(moduleBytes, at: i, end: end), isKeywordBoundary(i + moduleBytes.count, end: end) {
-                var p = i + moduleBytes.count
+            if matchesToken(moduleToken, at: i, end: end), isKeywordBoundary(i + moduleToken.count, end: end) {
+                var p = i + moduleToken.count
                 skipSpaces(&p, end)
 
                 if let nameRange = parseConstLikeName(start: p, end: end) {
@@ -592,8 +545,8 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // def
-            if matchBytes(defBytes, at: i, end: end), isKeywordBoundary(i + defBytes.count, end: end) {
-                let p = i + defBytes.count
+            if matchesToken(defToken, at: i, end: end), isKeywordBoundary(i + defToken.count, end: end) {
+                let p = i + defToken.count
                 let (nameRange, isSingleton) = parseDefNameRange(from: p, end: end)
                 if let nameRange {
                     items.append(KOutlineItem(kind: .method, nameRange: nameRange, level: 1, isSingleton: isSingleton))
@@ -618,8 +571,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
     }
     
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let n = skeleton.count
+        let n = storage.count
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
@@ -637,53 +589,36 @@ final class KSyntaxParserRuby: KSyntaxParser {
             if _lines[caretLine - 1].endState == .afterEnd { return (nil, nil) }
         }
 
-        let bytes = skeleton.bytes
         let maxBackLines = 1000
 
         var outer: String? = nil   // class / module
         var inner: String? = nil   // method (#foo / .bar)
 
-        func isSpaceOrTab(_ b: UInt8) -> Bool {
-            b == FC.space || b == FC.tab
-        }
-
         func startsWithDef(at p: Int, end: Int) -> Bool {
-            if p + 3 > end { return false }
-            return bytes[p] == 0x64 && bytes[p + 1] == 0x65 && bytes[p + 2] == 0x66
-                && (p + 3 == end || isSpaceOrTab(bytes[p + 3]))
+            return matchesToken("def", at: p, end: end)
+                && (p + 3 == end || isSpaceOrTab(storage.ascii(at: p + 3)))
         }
 
         func startsWithClass(at p: Int, end: Int) -> Bool {
-            if p + 5 > end { return false }
-            return bytes[p] == 0x63 && bytes[p + 1] == 0x6C && bytes[p + 2] == 0x61 && bytes[p + 3] == 0x73 && bytes[p + 4] == 0x73
-                && (p + 5 == end || isSpaceOrTab(bytes[p + 5]))
+            return matchesToken("class", at: p, end: end)
+                && (p + 5 == end || isSpaceOrTab(storage.ascii(at: p + 5)))
         }
 
         func startsWithModule(at p: Int, end: Int) -> Bool {
-            if p + 6 > end { return false }
-            return bytes[p] == 0x6D && bytes[p + 1] == 0x6F && bytes[p + 2] == 0x64 && bytes[p + 3] == 0x75 && bytes[p + 4] == 0x6C && bytes[p + 5] == 0x65
-                && (p + 6 == end || isSpaceOrTab(bytes[p + 6]))
-        }
-
-        func decode(_ r: Range<Int>) -> String {
-            String(decoding: bytes[r], as: UTF8.self)
+            return matchesToken("module", at: p, end: end)
+                && (p + 6 == end || isSpaceOrTab(storage.ascii(at: p + 6)))
         }
 
         func parseMethodName(afterDefAt p: Int, end: Int) -> String? {
             var q = p + 3
-            while q < end, isSpaceOrTab(bytes[q]) { q += 1 }
+            skipSpaces(&q, end)
             if q >= end { return nil }
 
             // トークン末尾（空白 or '(' まで）
             let tokenStart = q
-            var tokenEnd = q
-            var lastPeriod: Int? = nil
-            while tokenEnd < end {
-                let b = bytes[tokenEnd]
-                if isSpaceOrTab(b) || b == FC.leftParen { break }
-                if b == FC.period { lastPeriod = tokenEnd }   // FC.dot は無い。FC.period を使う。
-                tokenEnd += 1
-            }
+            let tokenEnd = storage.scan(in: q..<end, targets: [FC.space, FC.tab, FC.leftParen],
+                                        escape: nil)?.index ?? end
+            let lastPeriod = storage.find(".", in: tokenStart..<tokenEnd, direction: .backward)?.lowerBound
             if tokenStart >= tokenEnd { return nil }
 
             let nameStart: Int
@@ -697,23 +632,19 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             if nameStart >= tokenEnd { return nil }
-            let name = decode(nameStart..<tokenEnd)
+            let name = storage.string(in: nameStart..<tokenEnd)
             return (isSingleton ? "." : "#") + name
         }
 
         func parseContainerName(afterKeywordAt p: Int, kwLen: Int, end: Int) -> String? {
             var q = p + kwLen
-            while q < end, isSpaceOrTab(bytes[q]) { q += 1 }
+            skipSpaces(&q, end)
             if q >= end { return nil }
 
             let start = q
-            while q < end {
-                let b = bytes[q]
-                if isSpaceOrTab(b) || b == FC.lt { break } // "class Foo < Bar"
-                q += 1
-            }
+            q = storage.scan(in: q..<end, targets: [FC.space, FC.tab, FC.lt], escape: nil)?.index ?? end
             if start >= q { return nil }
-            return decode(start..<q)
+            return storage.string(in: start..<q)
         }
 
         // 行単位で最大 1000 行だけ遡る
@@ -739,9 +670,9 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
                 // 行頭の空白を飛ばしてから判定
                 var p = start
-                while p < end, isSpaceOrTab(bytes[p]) { p += 1 }
+                skipSpaces(&p, end)
 
-                if p < end, bytes[p] != FC.numeric {
+                if p < end, storage.ascii(at: p) != FC.numeric {
                     if inner == nil, startsWithDef(at: p, end: end) {
                         inner = parseMethodName(afterDefAt: p, end: end)
                     } else if outer == nil {
@@ -764,6 +695,120 @@ final class KSyntaxParserRuby: KSyntaxParser {
     
 
     
+    // MARK: - Scanning utilities
+
+    private func isSpaceOrTab(_ byte: UInt8?) -> Bool {
+        return byte == FC.space || byte == FC.tab
+    }
+
+    private func isSuffix(_ byte: UInt8?) -> Bool {
+        return byte == FC.question || byte == FC.exclamation || byte == FC.equals
+    }
+
+    private func isNonASCII(at index: Int) -> Bool {
+        guard index >= 0, index < storage.count else { return false }
+        return storage.skip(in: index..<(index + 1), allowed: [],
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func isIdentifierStart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentStartAZ_ }
+        return isNonASCII(at: index)
+    }
+
+    private func isIdentifierPart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentPartAZ09_ }
+        return isNonASCII(at: index)
+    }
+
+    private func skipIdentifier(from start: Int, to end: Int) -> Int {
+        return storage.skip(in: start..<end, allowed: _identifierBytes,
+                            includeNonASCII: true, direction: .forward)?.upperBound ?? start
+    }
+
+    private func skipASCII(from start: Int, to end: Int, allowed: [UInt8]) -> Int {
+        return storage.skip(in: start..<end, allowed: allowed,
+                            includeNonASCII: false, direction: .forward)?.upperBound ?? start
+    }
+
+    private func skipSpaces(_ index: inout Int, _ end: Int) {
+        index = skipASCII(from: index, to: end, allowed: _spaceBytes)
+    }
+
+    private func matchesToken(_ token: String, at index: Int, end: Int) -> Bool {
+        guard index >= 0, index + token.count <= end else { return false }
+        return storage.compare(index..<(index + token.count), with: token) == 0
+    }
+
+    private func matchesKeyword(in range: Range<Int>, keywords: [String]) -> Bool {
+        var lo = 0
+        var hi = keywords.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let cmp = storage.compare(range, with: keywords[mid]) else { return false }
+            if cmp == 0 { return true }
+            if cmp < 0 { hi = mid } else { lo = mid + 1 }
+        }
+        return false
+    }
+
+    private func textToken(in range: Range<Int>) -> KTextToken {
+        return KTextToken(bytes: Array(storage.string(in: range).utf8), length: range.count)
+    }
+
+    private func delimiter(at index: Int) -> KDelimiter {
+        if let byte = storage.ascii(at: index) { return .ascii(byte) }
+        return .text(textToken(in: index..<(index + 1)))
+    }
+
+    private func findUnescapedText(_ token: KTextToken, from start: Int, to end: Int, lineStart: Int) -> Range<Int>? {
+        var i = start
+        while i < end, let hit = storage.find(token.text, in: i..<end, direction: .forward) {
+            if !isEscaped(at: hit.lowerBound, from: lineStart) { return hit }
+            i = hit.lowerBound + 1
+        }
+        return nil
+    }
+
+    private func skipQuotedInLine(for quote: UInt8, in range: Range<Int>) -> KSkipResult {
+        guard !range.isEmpty, storage.ascii(at: range.lowerBound) == quote else { return .notFound }
+        guard let hit = storage.scan(in: (range.lowerBound + 1)..<range.upperBound,
+                                     targets: [quote, FC.lf], escape: FC.backSlash) else { return .notFound }
+        return hit.ascii == FC.lf ? .stopped(at: hit.index) : .found(next: hit.index + 1)
+    }
+
+    private func skipDelimitedInLine(in range: Range<Int>, allowNesting: Bool, escape: UInt8?) -> KSkipResult {
+        guard range.count > 1 else { return .notFound }
+        let start = range.lowerBound + 1
+        let end = range.upperBound
+        switch delimiter(at: range.lowerBound) {
+        case .text(let token):
+            if let hit = findUnescapedText(token, from: start, to: end, lineStart: start) {
+                return .found(next: hit.upperBound)
+            }
+            return .notFound
+
+        case .ascii(let opener):
+            let closer = FC.paired(of: opener) ?? opener
+            let canNest = allowNesting && opener != closer
+            let targets = canNest ? [closer, opener, FC.lf] : [closer, FC.lf]
+            var i = start
+            var depth = 1
+            while i < end, let hit = storage.scan(in: i..<end, targets: targets, escape: escape) {
+                if hit.ascii == FC.lf { return .stopped(at: hit.index) }
+                if canNest && hit.ascii == opener {
+                    depth += 1
+                } else if hit.ascii == closer {
+                    depth -= 1
+                    if depth == 0 { return .found(next: hit.index + 1) }
+                }
+                i = hit.index + 1
+            }
+            return .notFound
+        }
+    }
+
+
     // MARK: - Line scan
 
     private func scanFrom(line startLine: Int, minLine: Int) {
@@ -792,7 +837,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             return .afterEnd
 
         case .inMultiComment:
-            if isLineHeadDirective(lineRange: lineRange, directiveBytes: _commentEndBytes) {
+            if isLineHeadDirective(lineRange: lineRange, directive: _commentEnd) {
                 return .neutral
             }
             return .inMultiComment
@@ -820,10 +865,10 @@ final class KSyntaxParserRuby: KSyntaxParser {
             return scanLineStartingInPercentLiteral(lineRange: lineRange, close: close, allowNesting: allowNesting, depth: depth)
 
         case .neutral:
-            if isLineHeadDirective(lineRange: lineRange, directiveBytes: _endDirectiveBytes) {
+            if isLineHeadDirective(lineRange: lineRange, directive: _endDirective) {
                 return .afterEnd
             }
-            if isLineHeadDirective(lineRange: lineRange, directiveBytes: _commentBeginBytes) {
+            if isLineHeadDirective(lineRange: lineRange, directive: _commentBegin) {
                 return .inMultiComment
             }
             return scanLineForMultiLineState(lineRange: lineRange, startInDoubleQuote: false, startInSingleQuote: false)
@@ -834,20 +879,19 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
     // MARK: - Multi comment helpers
 
-    private func isLineHeadDirective(lineRange: Range<Int>, directiveBytes: [UInt8]) -> Bool {
+    private func isLineHeadDirective(lineRange: Range<Int>, directive: String) -> Bool {
         if lineRange.isEmpty { return false }
 
-        let skeleton = storage.skeletonString
         let head = lineRange.lowerBound
         let end = lineRange.upperBound
 
         // Ruby の =begin/=end は行頭（カラム0）前提：空白スキップ等はしない
-        if !skeleton.matchesPrefix(directiveBytes, at: head) { return false }
+        if !matchesToken(directive, at: head, end: end) { return false }
 
-        let next = head + directiveBytes.count
+        let next = head + directive.count
         if next >= end { return true }
 
-        let b = skeleton[next]
+        let b = storage.ascii(at: next)
         return b == FC.space || b == FC.tab
     }
 
@@ -861,7 +905,6 @@ final class KSyntaxParserRuby: KSyntaxParser {
         }
 
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
 
         var i = lineRange.lowerBound
@@ -870,17 +913,16 @@ final class KSyntaxParserRuby: KSyntaxParser {
         if startInDoubleQuote || startInSingleQuote {
             let quote = startInDoubleQuote ? FC.doubleQuote : FC.singleQuote
 
-            switch storage.skeletonString.scan(in: i..<end, targets: [quote], escape: FC.backSlash) {
-            case .notFound:
+            guard let close = storage.scan(in: i..<end, targets: [quote], escape: FC.backSlash)?.index else {
                 return endState(for: quote)
-
-            case .hit(let index, _):
-                i = index + 1
             }
+            i = close + 1
         }
 
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
 
             // # comment: 以降は無視
             if b == FC.numeric { // '#'
@@ -889,7 +931,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             
             // quote: 単行で閉じるなら飛ばす、閉じないなら複数行へ
             if b == FC.doubleQuote || b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                switch skipQuotedInLine(for: b, in: i..<end) {
                 case .found(let next):
                     i = next
                     continue
@@ -903,17 +945,16 @@ final class KSyntaxParserRuby: KSyntaxParser {
             // %q/%Q/%w/%W/%i/%I/%s/%S/%x/%X/%r/%R
             // - 単行で閉じれば読み飛ばす
             // - 閉じなければ endState
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
 
                 // %r/%R : 正規表現（既存ルート）
                 if _percentRegexTypeBytes.contains(type) {
                     let delimIndex = i + 2
                     if delimIndex >= end {
-                        return .inRegexPercent(close: FC.percent, allowNesting: false, depth: 1)
+                        return .inRegexPercent(close: .ascii(FC.percent), allowNesting: false, depth: 1)
                     }
 
-                    let info = percentDelimiterInfo(for: skeleton[delimIndex])
+                    let info = percentDelimiterInfo(at: delimIndex)
                     let bodyStart = delimIndex + 1
 
                     let rr = scanPercentRegexBodyInLine(
@@ -935,10 +976,10 @@ final class KSyntaxParserRuby: KSyntaxParser {
                 if _percentStringTypeBytes.contains(type) {
                     let delimIndex = i + 2
                     if delimIndex >= end {
-                        return .inPercentLiteral(close: FC.percent, allowNesting: false, depth: 1)
+                        return .inPercentLiteral(close: .ascii(FC.percent), allowNesting: false, depth: 1)
                     }
 
-                    let info = percentDelimiterInfo(for: skeleton[delimIndex])
+                    let info = percentDelimiterInfo(at: delimIndex)
                     let bodyStart = delimIndex + 1
 
                     let rr = scanPercentLiteralBodyInLine(
@@ -972,7 +1013,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // heredoc start candidate（クォート/正規表現/コメント外のみ）
-            if b == FC.lt, i + 1 < end, skeleton[i + 1] == FC.lt {
+            if b == FC.lt, i + 1 < end, storage.ascii(at: i + 1) == FC.lt {
                 if let hd = parseHeredocAtIntroducer(introducerStart: i, in: lineRange) {
                     return .inHeredoc(label: hd.label, allowIndent: hd.allowIndent)
                 }
@@ -1000,7 +1041,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
         return scanLineForMultiLineState(lineRange: rest, startInDoubleQuote: false, startInSingleQuote: false)
     }
     
-    private func scanLineStartingInPercentRegex(lineRange: Range<Int>, close: UInt8, allowNesting: Bool, depth: Int) -> KEndState {
+    private func scanLineStartingInPercentRegex(lineRange: Range<Int>, close: KDelimiter, allowNesting: Bool, depth: Int) -> KEndState {
         if lineRange.isEmpty { return .inRegexPercent(close: close, allowNesting: allowNesting, depth: depth) }
 
         let r = scanPercentRegexBodyInLine(startIndex: lineRange.lowerBound, in: lineRange, close: close, allowNesting: allowNesting, depth: depth)
@@ -1015,7 +1056,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
         return scanLineForMultiLineState(lineRange: rest, startInDoubleQuote: false, startInSingleQuote: false)
     }
     
-    private func scanLineStartingInPercentLiteral(lineRange: Range<Int>, close: UInt8, allowNesting: Bool, depth: Int) -> KEndState {
+    private func scanLineStartingInPercentLiteral(lineRange: Range<Int>, close: KDelimiter, allowNesting: Bool, depth: Int) -> KEndState {
         if lineRange.isEmpty { return .inPercentLiteral(close: close, allowNesting: allowNesting, depth: depth) }
 
         let r = scanPercentLiteralBodyInLine(startIndex: lineRange.lowerBound, in: lineRange, close: close, allowNesting: allowNesting, depth: depth)
@@ -1046,24 +1087,24 @@ final class KSyntaxParserRuby: KSyntaxParser {
     private func multiLineQuoteStartIndex(lineRange: Range<Int>, quote: UInt8) -> Int? {
         if lineRange.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
 
         var i = lineRange.lowerBound
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
 
             if b == FC.numeric { // '#'
                 break
             }
 
             // %q/%Q/%w/%W/%i/%I/%s/%S/%x/%X/%r/%R は飛ばす（中の quote を拾わない）
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
                 if _percentAllTypeBytes.contains(type) {
                     let openerIndex = i + 2
                     if openerIndex < end {
-                        switch skeleton.skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                        switch skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
                         case .found(let next):
                             i = next
                             continue
@@ -1080,7 +1121,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             if b == FC.doubleQuote || b == FC.singleQuote {
                 if b == quote {
                     // 対象 quote：閉じないなら開始位置
-                    switch skeleton.skipQuotedInLine(for: quote, in: i..<end) {
+                    switch skipQuotedInLine(for: quote, in: i..<end) {
                     case .found(let next):
                         i = next
                         continue
@@ -1089,7 +1130,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
                     }
                 } else {
                     // 反対 quote：閉じないなら矛盾なので nil
-                    switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                    switch skipQuotedInLine(for: b, in: i..<end) {
                     case .found(let next):
                         i = next
                         continue
@@ -1116,12 +1157,13 @@ final class KSyntaxParserRuby: KSyntaxParser {
     private func commentStartIndexInLine(lineRange: Range<Int>) -> Int? {
         if lineRange.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
 
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
 
             // '#' 以降はコメント
             if b == FC.numeric { // '#'
@@ -1129,13 +1171,12 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // %... は飛ばす（中の # を拾わない）
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
                 if _percentAllTypeBytes.contains(type) {
                     let delimIndex = i + 2
                     if delimIndex >= end { return nil }
 
-                    switch skeleton.skipDelimitedInLine(in: delimIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                    switch skipDelimitedInLine(in: delimIndex..<end, allowNesting: true, escape: FC.backSlash) {
                     case .found(let next):
                         i = next
                         continue
@@ -1147,7 +1188,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
             // quote は飛ばす（中の # を拾わない）
             if b == FC.doubleQuote || b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                switch skipQuotedInLine(for: b, in: i..<end) {
                 case .found(let next):
                     i = next
                     continue
@@ -1201,269 +1242,160 @@ final class KSyntaxParserRuby: KSyntaxParser {
         }
     }
     
-    private func percentDelimiterInfo(for opener: UInt8) -> (close: UInt8, allowNesting: Bool, initialDepth: Int) {
-        switch opener {
-        case FC.leftParen:  return (close: FC.rightParen,  allowNesting: true,  initialDepth: 1)
-        case FC.leftBracket:return (close: FC.rightBracket,allowNesting: true,  initialDepth: 1)
-        case FC.leftBrace:  return (close: FC.rightBrace,  allowNesting: true,  initialDepth: 1)
-        case FC.lt:         return (close: FC.gt,         allowNesting: true,  initialDepth: 1)
-        default:            return (close: opener,         allowNesting: false, initialDepth: 1)
+    private func percentDelimiterInfo(at index: Int) -> (close: KDelimiter, allowNesting: Bool, initialDepth: Int) {
+        let opener = delimiter(at: index)
+        guard case .ascii(let byte) = opener else { return (opener, false, 1) }
+        switch byte {
+        case FC.leftParen:   return (.ascii(FC.rightParen), true, 1)
+        case FC.leftBracket: return (.ascii(FC.rightBracket), true, 1)
+        case FC.leftBrace:   return (.ascii(FC.rightBrace), true, 1)
+        case FC.lt:          return (.ascii(FC.gt), true, 1)
+        default:             return (opener, false, 1)
         }
     }
 
     private func isRegexLikelyAfterSlash(slashIndex: Int, in lineRange: Range<Int>) -> Bool {
-        let skeleton = storage.skeletonString
+        let left = storage.skip(in: lineRange.lowerBound..<slashIndex, allowed: _spaceBytes,
+                                includeNonASCII: false, direction: .backward)?.lowerBound ?? slashIndex
+        if left == lineRange.lowerBound { return true }
+        let j = left - 1
+        let prev = storage.ascii(at: j)
 
-        // 直前の空白を飛ばす
-        var j = slashIndex - 1
-        while j >= lineRange.lowerBound {
-            let b = skeleton[j]
-            if b != FC.space && b != FC.tab { break }
-            j -= 1
-        }
-        if j < lineRange.lowerBound {
-            return true // 行頭は regex 寄り
-        }
-
-        // 直前の空白を飛ばしたあと、j は直前の非空白位置
-
-        let prev = skeleton[j]
-
-        // ★先に「キーワード直後」を見る（ここが重要）
-        if prev.isAsciiLower {
-            var k = j
-            while k >= lineRange.lowerBound, skeleton[k].isAsciiLower { k -= 1 }
-            let wordRange = (k + 1)..<(j + 1)
-            if skeleton.matches(words: _regexStartKeywordBytes, in: wordRange) {
-                return true
-            }
+        // 従来の英小文字の連続範囲。非ASCIIは境界判定に含めるがkeyword照合は実体で行う。
+        if prev?.isAsciiLower == true || isNonASCII(at: j) {
+            let wordRange = storage.skip(in: lineRange.lowerBound..<(j + 1), allowed: _lowercaseBytes,
+                                         includeNonASCII: true, direction: .backward) ?? (j..<(j + 1))
+            if matchesKeyword(in: wordRange, keywords: _regexStartKeywords) { return true }
         }
 
-        // ここから「除算寄り」の早期 return をして良い
-        if prev == FC.period { return false }   // FC.period がある前提
-        if prev.isIdentStartAZ_ || prev.isAsciiDigit { return false }
+        if prev == FC.period { return false }
+        if isIdentifierPart(at: j) { return false }
         if prev == FC.rightParen || prev == FC.rightBracket || prev == FC.rightBrace { return false }
 
-        // 2) 明確に「regex開始寄り」な直前記号
-        switch prev {
-        case FC.equals, FC.plus, FC.asterisk, FC.percent,
-             FC.caret, FC.pipe, FC.ampersand, FC.minus,
-             FC.exclamation, FC.question, FC.colon, FC.semicolon,
-             FC.comma, FC.leftParen, FC.leftBracket, FC.leftBrace,
-             FC.lt, FC.gt:
-            return true
-        default:
-            break
-        }
-
-        // 3) キーワード直後（if/elsif/when/while/until/unless）を regex 寄りにする
-        //    直前が英小文字の連続なら、その単語を拾って判定
-        if prev.isAsciiLower {
-            var k = j
-            while k >= lineRange.lowerBound, skeleton[k].isAsciiLower { k -= 1 }
-            let wordRange = (k + 1)..<(j + 1)
-
-            if skeleton.matches(words: _regexStartKeywordBytes, in: wordRange) {
-                return true
-            }
-        }
-
-        // 4) ここまで来たら「regex寄り」に倒す（色付けとして破綻しにくい側）
+        // その他の記号は従来通りregex寄り。
         return true
     }
 
-
     private func isEscaped(at index: Int, from lineStart: Int) -> Bool {
-        let skeleton = storage.skeletonString
-        var esc = 0
-        var k = index - 1
-        while k >= lineStart, skeleton[k] == FC.backSlash {
-            esc += 1
-            k -= 1
-        }
-        return (esc % 2) == 1
+        guard index > lineStart, storage.ascii(at: index - 1) == FC.backSlash else { return false }
+        let range = storage.skip(in: lineStart..<index, allowed: [FC.backSlash],
+                                 includeNonASCII: false, direction: .backward)
+        return ((range?.count ?? 0) & 1) == 1
     }
 
     // opener '/' を含む（/.../flags）
     private func scanRegexLiteralInLine(slashIndex: Int, in lineRange: Range<Int>) -> (closed: Bool, nextIndex: Int, endInClass: Int) {
-        let skeleton = storage.skeletonString
-        let end = lineRange.upperBound
-
-        var i = slashIndex + 1
-        var inClass = 0
-
-        while i < end {
-            let c = skeleton[i]
-
-            if c == FC.leftBracket {
-                if !isEscaped(at: i, from: lineRange.lowerBound) { inClass += 1 }
-                i += 1
-                continue
-            }
-            if c == FC.rightBracket, inClass > 0 {
-                if !isEscaped(at: i, from: lineRange.lowerBound) { inClass -= 1 }
-                i += 1
-                continue
-            }
-
-            if c == FC.slash, inClass == 0 {
-                if !isEscaped(at: i, from: lineRange.lowerBound) {
-                    i += 1
-                    // フラグをざっくり読み飛ばす
-                    while i < end, skeleton[i].isAsciiAlpha { i += 1 }
-                    return (closed: true, nextIndex: i, endInClass: 0)
-                }
-            }
-
-            i += 1
-        }
-
-        return (closed: false, nextIndex: end, endInClass: inClass)
+        let result = scanRegexBodyInLine(startIndex: slashIndex + 1, in: lineRange, inClass: 0)
+        return (result.closed, result.nextIndex, result.endInClass)
     }
 
     // opener を含まない（前行から継続している regex 本体）
     private func scanRegexBodyInLine(startIndex: Int, in lineRange: Range<Int>, inClass: Int) -> (closed: Bool, closeIndex: Int?, nextIndex: Int, endInClass: Int) {
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
-
         var i = startIndex
         var cls = inClass
 
-        while i < end {
-            let c = skeleton[i]
-
-            if c == FC.leftBracket {
-                if !isEscaped(at: i, from: lineRange.lowerBound) { cls += 1 }
-                i += 1
-                continue
+        while i < end, let hit = storage.scan(in: i..<end,
+                                             targets: [FC.leftBracket, FC.rightBracket, FC.slash],
+                                             escape: FC.backSlash) {
+            i = hit.index + 1
+            if hit.ascii == FC.leftBracket {
+                cls += 1
+            } else if hit.ascii == FC.rightBracket {
+                if cls > 0 { cls -= 1 }
+            } else if cls == 0 {
+                i = skipASCII(from: i, to: end, allowed: _alphaBytes)
+                return (true, hit.index, i, 0)
             }
-            if c == FC.rightBracket, cls > 0 {
-                if !isEscaped(at: i, from: lineRange.lowerBound) { cls -= 1 }
-                i += 1
-                continue
-            }
-
-            if c == FC.slash, cls == 0 {
-                if !isEscaped(at: i, from: lineRange.lowerBound) {
-                    let close = i
-                    i += 1
-                    while i < end, skeleton[i].isAsciiAlpha { i += 1 }
-                    return (closed: true, closeIndex: close, nextIndex: i, endInClass: 0)
-                }
-            }
-
-            i += 1
         }
-
-        return (closed: false, closeIndex: nil, nextIndex: end, endInClass: cls)
+        return (false, nil, end, cls)
     }
-    
+
     private func scanPercentLiteralBodyInLine(
         startIndex: Int,
         in lineRange: Range<Int>,
-        close: UInt8,
+        close: KDelimiter,
         allowNesting: Bool,
         depth: Int
     ) -> (closed: Bool, closeIndex: Int?, nextIndex: Int, endDepth: Int) {
-        let skeleton = storage.skeletonString
-        let end = lineRange.upperBound
-
-        var i = startIndex
-        var d = depth
-
-        while i < end {
-            let c = skeleton[i]
-
-            if c == close && !isEscaped(at: i, from: lineRange.lowerBound) {
-                d -= 1
-                if d == 0 {
-                    let closePos = i
-                    let next = i + 1
-                    return (closed: true, closeIndex: closePos, nextIndex: next, endDepth: 0)
-                }
-                i += 1
-                continue
-            }
-
-            if allowNesting {
-                // opener は close の対になるものだけネスト対象にする（{[(<）
-                if close == FC.rightParen,   c == FC.leftParen,   !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-                if close == FC.rightBracket, c == FC.leftBracket, !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-                if close == FC.rightBrace,   c == FC.leftBrace,   !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-                if close == FC.gt,           c == FC.lt,          !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-            }
-
-            i += 1
-        }
-
-        return (closed: false, closeIndex: nil, nextIndex: end, endDepth: d)
+        return scanPercentBodyInLine(startIndex: startIndex, in: lineRange, close: close,
+                                     allowNesting: allowNesting, depth: depth, regex: false)
     }
-
 
     private func scanPercentRegexBodyInLine(
         startIndex: Int,
         in lineRange: Range<Int>,
-        close: UInt8,
+        close: KDelimiter,
         allowNesting: Bool,
         depth: Int
     ) -> (closed: Bool, closeIndex: Int?, nextIndex: Int, endDepth: Int) {
-        let skeleton = storage.skeletonString
+        return scanPercentBodyInLine(startIndex: startIndex, in: lineRange, close: close,
+                                     allowNesting: allowNesting, depth: depth, regex: true)
+    }
+
+    private func scanPercentBodyInLine(
+        startIndex: Int,
+        in lineRange: Range<Int>,
+        close: KDelimiter,
+        allowNesting: Bool,
+        depth: Int,
+        regex: Bool
+    ) -> (closed: Bool, closeIndex: Int?, nextIndex: Int, endDepth: Int) {
         let end = lineRange.upperBound
+        switch close {
+        case .text(let token):
+            if let hit = findUnescapedText(token, from: startIndex, to: end, lineStart: lineRange.lowerBound) {
+                let next = regex ? skipASCII(from: hit.upperBound, to: end, allowed: _alphaBytes) : hit.upperBound
+                return (true, hit.lowerBound, next, 0)
+            }
+            return (false, nil, end, depth)
 
-        var i = startIndex
-        var d = depth
-
-        while i < end {
-            let c = skeleton[i]
-
-            if c == close && !isEscaped(at: i, from: lineRange.lowerBound) {
-                d -= 1
-                if d == 0 {
-                    let closePos = i
-                    i += 1
-                    while i < end, skeleton[i].isAsciiAlpha { i += 1 } // flags
-                    return (closed: true, closeIndex: closePos, nextIndex: i, endDepth: 0)
+        case .ascii(let closer):
+            var targets = [closer]
+            if allowNesting, let opener = FC.paired(of: closer), opener != closer {
+                targets.append(opener)
+            }
+            var i = startIndex
+            var d = depth
+            while i < end, let hit = storage.scan(in: i..<end, targets: targets, escape: nil) {
+                i = hit.index + 1
+                if isEscaped(at: hit.index, from: lineRange.lowerBound) { continue }
+                if hit.ascii == closer {
+                    d -= 1
+                    if d == 0 {
+                        if regex { i = skipASCII(from: i, to: end, allowed: _alphaBytes) }
+                        return (true, hit.index, i, 0)
+                    }
+                } else {
+                    d += 1
                 }
-                i += 1
-                continue
             }
-
-            if allowNesting {
-                // opener は close の対になるものだけネスト対象にする（{[(
-                if close == FC.rightParen, c == FC.leftParen, !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-                if close == FC.rightBracket, c == FC.leftBracket, !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-                if close == FC.rightBrace, c == FC.leftBrace, !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-                if close == FC.gt, c == FC.lt, !isEscaped(at: i, from: lineRange.lowerBound) { d += 1; i += 1; continue }
-            }
-
-            i += 1
+            return (false, nil, end, d)
         }
-
-        return (closed: false, closeIndex: nil, nextIndex: end, endDepth: d)
     }
 
     // neutral 行内で「閉じない /regex/ の開始位置」を探す（見つかったら slash の index を返す）
     private func multiLineRegexSlashStartIndex(lineRange: Range<Int>) -> Int? {
         if lineRange.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
 
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
 
             if b == FC.numeric { // '#'
                 break
             }
 
             // %q/%Q/%w/%W/%i/%I/%s/%S/%x/%X/%r/%R は飛ばす（中の / を拾わない）
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
                 if _percentAllTypeBytes.contains(type) {
                     let openerIndex = i + 2
                     if openerIndex < end {
-                        switch skeleton.skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                        switch skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
                         case .found(let next):
                             i = next
                             continue
@@ -1478,7 +1410,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
             // quote は飛ばす（中の / を拾わない）
             if b == FC.doubleQuote || b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                switch skipQuotedInLine(for: b, in: i..<end) {
                 case .found(let next):
                     i = next
                     continue
@@ -1505,17 +1437,18 @@ final class KSyntaxParserRuby: KSyntaxParser {
     private func multiLineRegexPercentStartIndex(lineRange: Range<Int>) -> Int? {
         if lineRange.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
 
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
             if b == FC.numeric { break } // '#'
 
             // quote は飛ばす
             if b == FC.doubleQuote || b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                switch skipQuotedInLine(for: b, in: i..<end) {
                 case .found(let next):
                     i = next
                     continue
@@ -1525,15 +1458,14 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // %q... 等は “誤検出防止として” 単行で飛ばすが、閉じない場合は nil（この関数の担当外）
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
 
                 // %r/%R だけが対象
                 if _percentRegexTypeBytes.contains(type) {
                     let delimIndex = i + 2
                     if delimIndex >= end { return i }
 
-                    let info = percentDelimiterInfo(for: skeleton[delimIndex])
+                    let info = percentDelimiterInfo(at: delimIndex)
                     let bodyStart = delimIndex + 1
 
                     let rr = scanPercentRegexBodyInLine(
@@ -1556,7 +1488,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
                     let delimIndex = i + 2
                     if delimIndex >= end { return nil }
 
-                    switch skeleton.skipDelimitedInLine(in: delimIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                    switch skipDelimitedInLine(in: delimIndex..<end, allowNesting: true, escape: FC.backSlash) {
                     case .found(let next):
                         i = next
                         continue
@@ -1576,19 +1508,20 @@ final class KSyntaxParserRuby: KSyntaxParser {
     private func multiLinePercentLiteralStartIndex(lineRange: Range<Int>) -> Int? {
         if lineRange.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
 
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
 
             // '#' comment 以降は無視
             if b == FC.numeric { break }
 
             // quote は飛ばす（中の % を拾わない）
             if b == FC.doubleQuote || b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                switch skipQuotedInLine(for: b, in: i..<end) {
                 case .found(let next):
                     i = next
                     continue
@@ -1610,8 +1543,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // %q/%Q/%w/%W/%i/%I/%s/%S/%x/%X を探す
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
 
                 // %r/%R を含む “percent 全般” は中身を飛ばす（誤検出防止）
                 if _percentAllTypeBytes.contains(type) {
@@ -1622,7 +1554,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
                     }
 
                     // delimiter から閉じまでを「単行で」スキップできるなら飛ばす
-                    switch skeleton.skipDelimitedInLine(in: delimIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                    switch skipDelimitedInLine(in: delimIndex..<end, allowNesting: true, escape: FC.backSlash) {
                     case .found(let next):
                         i = next
                         continue
@@ -1647,12 +1579,13 @@ final class KSyntaxParserRuby: KSyntaxParser {
     private func heredocIntroducerRangeInLine(lineRange: Range<Int>) -> Range<Int>? {
         if lineRange.isEmpty { return nil }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
 
         var i = lineRange.lowerBound
         while i < end {
-            let b = skeleton[i]
+            guard let marker = storage.scan(in: i..<end, targets: _syntaxMarkers, escape: nil) else { break }
+            i = marker.index
+            let b = marker.ascii
 
             // # comment: 以降は無視
             if b == FC.numeric { // '#'
@@ -1660,12 +1593,11 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // %... は飛ばす（中の << を拾わない）
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
                 if _percentAllTypeBytes.contains(type) {
                     let openerIndex = i + 2
                     if openerIndex < end {
-                        switch skeleton.skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                        switch skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
                         case .found(let next):
                             i = next
                             continue
@@ -1679,7 +1611,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
 
             // quote は飛ばす（中の << を拾わない）
             if b == FC.doubleQuote || b == FC.singleQuote {
-                switch skeleton.skipQuotedInLine(for: b, in: i..<end) {
+                switch skipQuotedInLine(for: b, in: i..<end) {
                 case .found(let next):
                     i = next
                     continue
@@ -1701,7 +1633,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // heredoc introducer
-            if b == FC.lt, i + 1 < end, skeleton[i + 1] == FC.lt {
+            if b == FC.lt, i + 1 < end, storage.ascii(at: i + 1) == FC.lt {
                 if let hd = parseHeredocAtIntroducer(introducerStart: i, in: lineRange) {
                     return hd.introducerRange
                 }
@@ -1717,24 +1649,23 @@ final class KSyntaxParserRuby: KSyntaxParser {
     private func parseHeredocAtIntroducer(
         introducerStart: Int,
         in lineRange: Range<Int>
-    ) -> (label: [UInt8], allowIndent: Bool, introducerRange: Range<Int>)? {
-        let skeleton = storage.skeletonString
+    ) -> (label: KTextToken, allowIndent: Bool, introducerRange: Range<Int>)? {
         let end = lineRange.upperBound
 
         var j = introducerStart + 2
         if j >= end { return nil }
 
         // `<<=` は除外
-        if skeleton[j] == FC.equals { return nil }
+        if storage.ascii(at: j) == FC.equals { return nil }
 
         var allowIndent = false
-        if skeleton[j] == FC.minus || skeleton[j] == FC.tilde {
+        if storage.ascii(at: j) == FC.minus || storage.ascii(at: j) == FC.tilde {
             allowIndent = true
             j += 1
             if j >= end { return nil }
         }
 
-        let c = skeleton[j]
+        let c = storage.ascii(at: j)
 
         // quoted label: <<'EOF' / <<"EOF"
         if c == FC.singleQuote || c == FC.doubleQuote {
@@ -1745,7 +1676,7 @@ final class KSyntaxParserRuby: KSyntaxParser {
         }
 
         // unquoted label: <<EOF
-        if !(c.isAsciiUpper || c == FC.underscore) { return nil }
+        if !(c?.isAsciiUpper == true || c == FC.underscore) { return nil }
 
         if let info = readUnquotedLabel(from: j, in: lineRange) {
             return (label: info.label, allowIndent: allowIndent, introducerRange: introducerStart..<info.endExclusive)
@@ -1754,92 +1685,51 @@ final class KSyntaxParserRuby: KSyntaxParser {
         return nil
     }
 
-    private func readQuotedLabel(from quoteIndex: Int, in lineRange: Range<Int>) -> (label: [UInt8], endExclusive: Int)? {
-        let skeleton = storage.skeletonString
-        let quote = skeleton[quoteIndex]
-
-        var i = quoteIndex + 1
+    private func readQuotedLabel(from quoteIndex: Int, in lineRange: Range<Int>) -> (label: KTextToken, endExclusive: Int)? {
+        guard let quote = storage.ascii(at: quoteIndex) else { return nil }
+        let start = quoteIndex + 1
         let end = lineRange.upperBound
-        if i >= end { return nil }
-
-        let start = i
-        while i < end {
-            if skeleton[i] == quote {
-                if i <= start { return nil }
-                let label = Array(skeleton.bytes(in: start..<i))
-                return (label: label, endExclusive: i + 1)
-            }
-            i += 1
-        }
-
-        return nil
+        guard start < end,
+              let hit = storage.scan(in: start..<end, targets: [quote], escape: nil),
+              hit.index > start else { return nil }
+        return (textToken(in: start..<hit.index), hit.index + 1)
     }
 
-    private func readUnquotedLabel(from startIndex: Int, in lineRange: Range<Int>) -> (label: [UInt8], endExclusive: Int)? {
-        let skeleton = storage.skeletonString
-        let end = lineRange.upperBound
-
-        var i = startIndex
-        while i < end {
-            let b = skeleton[i]
-            if !(b.isAsciiUpper || b.isAsciiDigit || b == FC.underscore) {
-                break
-            }
-            i += 1
-        }
-
-        if i <= startIndex { return nil }
-        let label = Array(skeleton.bytes(in: startIndex..<i))
-        return (label: label, endExclusive: i)
+    private func readUnquotedLabel(from startIndex: Int, in lineRange: Range<Int>) -> (label: KTextToken, endExclusive: Int)? {
+        let end = skipASCII(from: startIndex, to: lineRange.upperBound, allowed: _heredocLabelBytes)
+        guard end > startIndex else { return nil }
+        return (textToken(in: startIndex..<end), end)
     }
 
-    private func isHeredocTerminatorLine(lineRange: Range<Int>, label: [UInt8], allowIndent: Bool) -> Bool {
+    private func isHeredocTerminatorLine(lineRange: Range<Int>, label: KTextToken, allowIndent: Bool) -> Bool {
         if lineRange.isEmpty { return false }
-        let skeleton = storage.skeletonString
-
         var head = lineRange.lowerBound
         let end = lineRange.upperBound
+        if allowIndent { skipSpaces(&head, end) }
 
-        if allowIndent {
-            while head < end {
-                let b = skeleton[head]
-                if b != FC.space && b != FC.tab { break }
-                head += 1
-            }
-        }
-
-        if label.isEmpty { return false }
-        if head + label.count > end { return false }
-
-        if !skeleton.matchesPrefix(label, at: head) { return false }
-
-        let next = head + label.count
-        if next >= end { return true }
-
-        let b = skeleton[next]
-        return b == FC.space || b == FC.tab
+        guard label.length > 0, head + label.length <= end,
+              storage.compare(head..<(head + label.length), with: label.text) == 0 else { return false }
+        let next = head + label.length
+        return next >= end || isSpaceOrTab(storage.ascii(at: next))
     }
-    
-    
+
+
     private func neutralLineSpans(lineRange: Range<Int>, paintRange: Range<Int>) -> [KAttributedSpan] {
         if lineRange.isEmpty || paintRange.isEmpty { return [] }
 
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
-
-        func isSuffix(_ b: UInt8) -> Bool {
-            b == FC.question || b == FC.exclamation || b == FC.equals
-        }
-        func isDigitOrUnderscore(_ b: UInt8) -> Bool {
-            b.isAsciiDigit || b == FC.underscore
-        }
 
         var spans: [KAttributedSpan] = []
         spans.reserveCapacity(8)
 
         var i = lineRange.lowerBound
         while i < end {
-            let b = skeleton[i]
+            let b = storage.ascii(at: i)
+
+            if isSpaceOrTab(b) {
+                skipSpaces(&i, end)
+                continue
+            }
 
             // コメント開始
             if b == FC.numeric { // '#'
@@ -1851,58 +1741,19 @@ final class KSyntaxParserRuby: KSyntaxParser {
                 break
             }
 
-            // "..."
-            if b == FC.doubleQuote {
+            // "..." / '...'
+            if let quote = b, quote == FC.doubleQuote || quote == FC.singleQuote {
                 let start = i
-                i += 1
-                while i < end {
-                    let c = skeleton[i]
-                    if c == FC.backSlash {
-                        i += 1
-                        if i < end { i += 1 }
-                        continue
-                    }
-                    if c == FC.doubleQuote {
-                        i += 1
-                        let r = start..<i
-                        let p = paintRange.clamped(to: r)
-                        if !p.isEmpty { spans.append(makeSpan(range: p, role: .string)) }
-                        break
-                    }
-                    i += 1
-                }
-                if i >= end {
-                    let r = start..<end
-                    let p = paintRange.clamped(to: r)
+                if let close = storage.scan(in: (i + 1)..<end, targets: [quote], escape: FC.backSlash)?.index {
+                    i = close + 1
+                    let p = paintRange.clamped(to: start..<i)
                     if !p.isEmpty { spans.append(makeSpan(range: p, role: .string)) }
-                    break
+                } else {
+                    i = end
                 }
-                continue
-            }
-
-            // '...'
-            if b == FC.singleQuote {
-                let start = i
-                i += 1
-                while i < end {
-                    let c = skeleton[i]
-                    if c == FC.backSlash {
-                        i += 1
-                        if i < end { i += 1 }
-                        continue
-                    }
-                    if c == FC.singleQuote {
-                        i += 1
-                        let r = start..<i
-                        let p = paintRange.clamped(to: r)
-                        if !p.isEmpty { spans.append(makeSpan(range: p, role: .string)) }
-                        break
-                    }
-                    i += 1
-                }
+                // 従来通り、行末で終了した場合のspanを維持する。
                 if i >= end {
-                    let r = start..<end
-                    let p = paintRange.clamped(to: r)
+                    let p = paintRange.clamped(to: start..<end)
                     if !p.isEmpty { spans.append(makeSpan(range: p, role: .string)) }
                     break
                 }
@@ -1923,12 +1774,11 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // %q/%Q/%w/%W/%i/%I/%s/%S/%x/%X/%r/%R（単行で閉じるものは丸ごと塗る）
-            if b == FC.percent, i + 1 < end {
-                let type = skeleton[i + 1]
+            if b == FC.percent, i + 1 < end, let type = storage.ascii(at: i + 1) {
                 if _percentAllTypeBytes.contains(type) {
                     let openerIndex = i + 2
                     if openerIndex < end {
-                        switch skeleton.skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
+                        switch skipDelimitedInLine(in: openerIndex..<end, allowNesting: true, escape: FC.backSlash) {
                         case .found(let next):
                             let r = i..<next
                             let p = paintRange.clamped(to: r)
@@ -1952,16 +1802,13 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // 数値（簡易）：digits/underscore、少数は ".<digit>" を含める
-            if b.isAsciiDigit {
+            if b?.isAsciiDigit == true {
                 let start = i
-                i += 1
-                while i < end, isDigitOrUnderscore(skeleton[i]) { i += 1 }
+                i = skipASCII(from: i + 1, to: end, allowed: _numberBytes)
 
                 // 小数部（"." の次が数字なら採用）
-                if i + 1 < end, skeleton[i] == FC.period, skeleton[i + 1].isAsciiDigit {
-                    i += 1 // '.'
-                    i += 1 // digit
-                    while i < end, isDigitOrUnderscore(skeleton[i]) { i += 1 }
+                if i + 1 < end, storage.ascii(at: i) == FC.period, storage.ascii(at: i + 1)?.isAsciiDigit == true {
+                    i = skipASCII(from: i + 2, to: end, allowed: _numberBytes)
                 }
 
                 let numberRange = start..<i
@@ -1973,14 +1820,14 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
             
             // "::"（定数/名前空間参照）の後半 ':' はシンボル開始ではない
-            if b == FC.colon, i > lineRange.lowerBound, skeleton[i - 1] == FC.colon {
+            if b == FC.colon, i > lineRange.lowerBound, storage.ascii(at: i - 1) == FC.colon {
                 i += 1
                 continue
             }
 
             // シンボル :foo / :foo? など（簡易）→ variable 色に合わせる
             if b == FC.colon, i + 1 < end {
-                let next = skeleton[i + 1]
+                let next = storage.ascii(at: i + 1)
 
                 // :"..."/:'...'
                 if next == FC.doubleQuote || next == FC.singleQuote {
@@ -1995,11 +1842,10 @@ final class KSyntaxParserRuby: KSyntaxParser {
                 }
 
                 // :ident
-                if next.isIdentStartAZ_ {
+                if isIdentifierStart(at: i + 1) {
                     let start = i
-                    i += 2
-                    while i < end, skeleton[i].isIdentPartAZ09_ { i += 1 }
-                    if i < end, isSuffix(skeleton[i]) { i += 1 }
+                    i = skipIdentifier(from: i + 2, to: end)
+                    if i < end, isSuffix(storage.ascii(at: i)) { i += 1 }
 
                     let symRange = start..<i
                     let p = paintRange.clamped(to: symRange)
@@ -2013,15 +1859,14 @@ final class KSyntaxParserRuby: KSyntaxParser {
             // 変数：@foo / @@foo
             if b == FC.at {
                 let start = i
-                if i + 1 < end, skeleton[i + 1] == FC.at {
+                if i + 1 < end, storage.ascii(at: i + 1) == FC.at {
                     i += 2
                 } else {
                     i += 1
                 }
 
-                if i < end, skeleton[i].isIdentStartAZ_ {
-                    i += 1
-                    while i < end, skeleton[i].isIdentPartAZ09_ { i += 1 }
+                if i < end, isIdentifierStart(at: i) {
+                    i = skipIdentifier(from: i + 1, to: end)
 
                     let varRange = start..<i
                     let p = paintRange.clamped(to: varRange)
@@ -2040,14 +1885,12 @@ final class KSyntaxParserRuby: KSyntaxParser {
             if b == FC.dollar, i + 1 < end {
                 let start = i
                 i += 1
-                let c = skeleton[i]
+                let c = storage.ascii(at: i)
 
-                if c.isAsciiDigit {
-                    i += 1
-                    while i < end, skeleton[i].isAsciiDigit { i += 1 }
-                } else if c.isIdentStartAZ_ {
-                    i += 1
-                    while i < end, skeleton[i].isIdentPartAZ09_ { i += 1 }
+                if c?.isAsciiDigit == true {
+                    i = skipASCII(from: i + 1, to: end, allowed: _decimalDigits)
+                } else if isIdentifierStart(at: i) {
+                    i = skipIdentifier(from: i + 1, to: end)
                 } else {
                     // $! $@ $? など：次の1文字を含める
                     i += 1
@@ -2062,20 +1905,15 @@ final class KSyntaxParserRuby: KSyntaxParser {
             }
 
             // keyword（識別子）: [A-Za-z_][A-Za-z0-9_]*[?!＝]?（末尾は 0〜1 個）
-            if b.isIdentStartAZ_ {
+            if b?.isIdentStartAZ_ ?? isNonASCII(at: i) {
                 let start = i
-                i += 1
-                while i < end {
-                    let c = skeleton[i]
-                    if !c.isIdentPartAZ09_ { break }
-                    i += 1
-                }
-                if i < end, isSuffix(skeleton[i]) {
+                i = skipIdentifier(from: i + 1, to: end)
+                if i < end, isSuffix(storage.ascii(at: i)) {
                     i += 1
                 }
 
                 let wordRange = start..<i
-                if !keywords.isEmpty, skeleton.matches(words: keywords, in: wordRange) {
+                if matchesKeyword(in: wordRange, keywords: _keywordTexts) {
                     let p = paintRange.clamped(to: wordRange)
                     if !p.isEmpty {
                         spans.append(makeSpan(range: p, role: .keyword))
