@@ -1618,10 +1618,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
             return false
         }
 
-        let targetString = textStorage.string
-
         if let result = engine.searchAdvancingIfNeeded(
-            in: targetString,
+            in: textStorage,
             anchorRange: selectionRange,
             direction: direction
         ) {
@@ -1633,7 +1631,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         let wrappedAnchorRange = wrappedSearchAnchorRange(for: direction)
 
         guard let wrappedResult = engine.searchAdvancingIfNeeded(
-            in: targetString,
+            in: textStorage,
             anchorRange: wrappedAnchorRange,
             direction: direction
         ) else {
@@ -1659,7 +1657,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard let engine = makePanelSearchEngine() else {
             return nil
         }
-        return engine.searchAdvancingIfNeeded(in: textStorage.string, anchorRange: anchorRange, direction: direction)
+        return engine.searchAdvancingIfNeeded(in: textStorage, anchorRange: anchorRange, direction: direction)
     }
     
     @discardableResult
@@ -1693,19 +1691,16 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         }
         
         let targetRange: Range<Int>
-        let postSelectionLowerBound: Int
         
         let selectionOnly = UserDefaults.standard.bool(forKey: KDefaultSearchKey.selectionOnly)
         if selectionOnly {
             targetRange = selectionRange
-            postSelectionLowerBound = selectionRange.lowerBound
         } else {
             targetRange = 0..<textStorage.count
-            postSelectionLowerBound = 0
         }
         
-        let (count, length) = replaceAll(for: targetRange, entry: entry)
-        var postSelection = postSelectionLowerBound..<postSelectionLowerBound + length
+        let (count, resultRange) = replaceAll(for: targetRange, entry: entry)
+        var postSelection = resultRange
         if postSelection == 0..<textStorage.count {
             postSelection = 0..<0
         }
@@ -1719,25 +1714,23 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     }
     
     @discardableResult
-    func replaceAll(for range: Range<Int>) -> (count: Int, length: Int) {
+    func replaceAll(for range: Range<Int>) -> (count: Int, range: Range<Int>) {
         guard let entry = makePanelSearchEntry() else {
-            return (0, range.count)
+            return (0, range)
         }
         return replaceAll(for: range, entry: entry)
     }
     
     @discardableResult
-    func replaceAll(for range: Range<Int>, entry: KSearchEntry) -> (count: Int, length: Int) {
+    func replaceAll(for range: Range<Int>, entry: KSearchEntry) -> (count: Int, range: Range<Int>) {
         if range.isEmpty {
             NSSound.beep()
-            return (0, range.count)
+            return (0, range)
         }
         guard range.lowerBound >= 0, range.upperBound <= textStorage.count else {
             log("range is out of bounds.", from: self)
-            return (0, range.count)
+            return (0, range)
         }
-        
-        let wholeString = textStorage.string
         
         let engine: KSearchEngine
         do {
@@ -1745,20 +1738,20 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         } catch {
             log("searchString is invalid.", from: self)
             NSSound.beep()
-            return (0, range.count)
+            return (0, range)
         }
         
-        guard let result = engine.replaceAll(in: wholeString, range: range) else {
+        guard let result = engine.replaceAll(in: textStorage, range: range) else {
             log("replaceAll failed.", from: self)
-            return (0, range.count)
+            return (0, range)
         }
         
         guard result.count > 0 else {
-            return (0, range.count)
+            return (0, range)
         }
         
-        textStorage.replaceString(in: range, with: result.string)
-        return (result.count, result.string.count)
+        guard let edit = replaceText(in: range, with: result.string) else { return (0, range) }
+        return (result.count, edit.insertedRange)
     }
     
     private func makePanelSearchEntry() -> KSearchEntry? {

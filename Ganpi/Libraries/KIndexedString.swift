@@ -42,6 +42,56 @@ final class KIndexedString {
         }
     }
 
+    // ストレージの書記素座標とFoundationのUTF-16座標の対応。
+    // 全書記素がUTF-16一単位なら配列を保持しない。
+    struct UTF16Coordinates {
+        let count: Int
+        private let _boundaries: [Int]?
+
+        fileprivate init(count: Int, boundaries: [Int]? = nil) {
+            self.count = count
+            _boundaries = boundaries
+        }
+
+        var utf16Count: Int { _boundaries?.last ?? count }
+
+        func utf16Range(for range: Range<Int>) -> Range<Int>? {
+            guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
+            guard let boundaries = _boundaries else { return range }
+            return boundaries[range.lowerBound]..<boundaries[range.upperBound]
+        }
+
+        func boundary(atUTF16 offset: Int) -> Boundary? {
+            guard offset >= 0, offset <= utf16Count else { return nil }
+            guard let boundaries = _boundaries else {
+                return Boundary(before: offset, after: offset)
+            }
+            var lower = 0
+            var upper = count
+            while lower < upper {
+                let middle = lower + (upper - lower) / 2
+                if boundaries[middle] < offset { lower = middle + 1 } else { upper = middle }
+            }
+            if boundaries[lower] == offset { return Boundary(before: lower, after: lower) }
+            return Boundary(before: lower - 1, after: lower)
+        }
+
+        // 一致の両端が書記素境界にある場合だけ、文書の範囲として扱う。
+        func exactRange(forUTF16 range: Range<Int>) -> Range<Int>? {
+            guard let start = boundary(atUTF16: range.lowerBound),
+                  let end = boundary(atUTF16: range.upperBound),
+                  start.before == start.after, end.before == end.after else { return nil }
+            return start.before..<end.after
+        }
+
+        // 内部に入る端点を外側へ丸める。空範囲は後方の境界で空範囲のまま。
+        func coveringRange(forUTF16 range: Range<Int>) -> Range<Int>? {
+            guard let start = boundary(atUTF16: range.lowerBound),
+                  let end = boundary(atUTF16: range.upperBound) else { return nil }
+            return range.isEmpty ? end.after..<end.after : start.before..<end.after
+        }
+    }
+
     // 編集指示と実際の書記素境界変化を区別して保持する。
     // 元の文書を参照せず、編集後に旧座標を変換するための値型。
     struct EditCoordinates {
@@ -251,6 +301,20 @@ final class KIndexedString {
             }
             return boundaries
         }
+    }
+
+    // sourceは同一の書記素列を取得済みの場合だけ渡す。
+    func utf16Coordinates(source: String? = nil) throws -> UTF16Coordinates {
+        let text: String
+        if let source { text = source } else { text = try string() }
+        guard text.utf8.count == byteCount else { throw Failure.invalidResult }
+        let length = text.utf16.count
+        if length == count {
+            return UTF16Coordinates(count: count)
+        }
+        let boundaries = try utf16Boundaries(in: 0..<count, source: text)
+        guard boundaries.last == length else { throw Failure.invalidResult }
+        return UTF16Coordinates(count: count, boundaries: boundaries)
     }
 
     // MARK: - 編集

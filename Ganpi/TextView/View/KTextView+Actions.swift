@@ -120,7 +120,7 @@ extension KTextView {
         }
 
         if cmd.isGlobal {
-            let (count, length) = replaceAll(for: targetRange, entry: entry)
+            let (count, resultRange) = replaceAll(for: targetRange, entry: entry)
             if count == 0 { return }
 
             let caret: Int
@@ -129,10 +129,10 @@ extension KTextView {
                 caret = 0
 
             case "currentLine", "selection":
-                caret = targetRange.lowerBound + length
+                caret = resultRange.upperBound
 
             default:
-                caret = targetRange.lowerBound + length
+                caret = resultRange.upperBound
             }
 
             selectionRange = caret ..< caret
@@ -140,7 +140,7 @@ extension KTextView {
         }
 
         let anchor = targetRange.lowerBound ..< targetRange.lowerBound
-        guard let hit = engine.search(in: textStorage.string, anchorRange: anchor, direction: .forward) else {
+        guard let hit = engine.search(in: textStorage, anchorRange: anchor, direction: .forward) else {
             NSSound.beep()
             return
         }
@@ -150,10 +150,7 @@ extension KTextView {
             return
         }
 
-        textStorage.replaceString(in: hit, with: cmd.replacement)
-
-        let caret = hit.lowerBound + cmd.replacement.count
-        selectionRange = caret ..< caret
+        replaceText(in: hit, with: cmd.replacement)
     }
     
     // MARK: - Command line (:g / :v) action

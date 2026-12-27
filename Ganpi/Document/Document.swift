@@ -292,7 +292,7 @@ extension Document {
         
         do {
             let engine = try KSearchEngine(entry: entry)
-            guard let ranges = engine.allMatches(in: textStorage.string, range: 0..<textStorage.count) else {
+            guard let ranges = engine.allMatches(in: textStorage, range: 0..<textStorage.count) else {
                 setScriptError("Invalid search range.", in: command)
                 return NSAppleEventDescriptor.list()
             }
@@ -338,13 +338,15 @@ extension Document {
         
         do {
             let engine = try KSearchEngine(entry: entry)
-            guard let result = engine.replaceAll(in: textStorage.string, range: 0..<textStorage.count) else {
+            guard let result = engine.replaceAll(in: textStorage, range: 0..<textStorage.count) else {
                 setScriptError("Invalid replacement range.", in: command)
                 return 0
             }
             
-            if result.count > 0 {
-                textStorage.replaceString(in: 0..<textStorage.count, with: result.string)
+            if result.count > 0,
+               !textStorage.replaceString(in: 0..<textStorage.count, with: result.string) {
+                setScriptError("Replacement failed.", in: command)
+                return 0
             }
             
             return NSNumber(value: result.count)

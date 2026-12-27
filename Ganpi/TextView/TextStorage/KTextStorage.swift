@@ -111,6 +111,7 @@ protocol KTextStorageReadable: KTextStorageCommon {
     func string(in range:Range<Int>) -> String
     func stringIfValid(in range: Range<Int>) -> String?
     func completionSnapshot() -> KCompletionSnapshot
+    func utf16Coordinates() -> KIndexedString.UTF16Coordinates?
     func utf16Boundaries(in range: Range<Int>) -> [Int]?
     func rangeCoveringUTF8Bytes(_ byteRange: Range<Int>) -> Range<Int>?
 
@@ -220,6 +221,7 @@ final class KTextStorage: KTextStorageProtocol {
     private var _lineNumberCharacterMaxWidth: CGFloat?
     private var _paragraphs: KTextParagraphs?
     private var _string: String?
+    private var _utf16Coordinates: KIndexedString.UTF16Coordinates?
     
     // for undo.
     private let _undoBlobDirectory: URL?
@@ -325,6 +327,14 @@ final class KTextStorage: KTextStorageProtocol {
             log("Could not clone completion snapshot: \(error)", from: self)
             return .empty
         }
+    }
+
+    // 検索など全文の座標変換が必要なときだけ生成し、文書変更まで再利用する。
+    func utf16Coordinates() -> KIndexedString.UTF16Coordinates? {
+        if let cached = _utf16Coordinates { return cached }
+        let coordinates = try? _indexed.utf16Coordinates(source: string)
+        _utf16Coordinates = coordinates
+        return coordinates
     }
 
     func utf16Boundaries(in range: Range<Int>) -> [Int]? {
@@ -453,6 +463,7 @@ final class KTextStorage: KTextStorageProtocol {
         if oldReturnCount != newReturnCount { _hardLineCount = nil }
         _paragraphs = nil
         _string = nil
+        _utf16Coordinates = nil
         _newlineCache = nil
 
         _parser.noteEdit(oldRange: edit.oldRange, newCount: edit.newRange.count)

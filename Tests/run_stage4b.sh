@@ -16,6 +16,7 @@ xcrun swiftc -O -swift-version 5 \
     Ganpi/Libraries/KIndexedString.swift \
     Ganpi/Utilities/Character.swift Ganpi/Utilities/UInt8.swift Ganpi/Utilities/KFuncChar.swift \
     Ganpi/TextView/Parser/KCompletionSnapshot.swift \
+    Ganpi/SearchPanels/KSearchEngine.swift \
     Ganpi/TextView/TextStorage/KTextStorage.swift Ganpi/TextView/TextStorage/KTextParagraphs.swift \
     Ganpi/TextView/Undo/KUndoManager.swift Ganpi/TextView/Undo/KBlobRef.swift \
     Tests/test_indexed_storage.swift "$tmp"/*.o -o "$tmp/test_indexed_storage"

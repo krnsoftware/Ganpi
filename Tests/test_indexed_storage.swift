@@ -95,6 +95,33 @@ struct KIndexedStorageTests {
             }
         }
         check(storage.utf16Boundaries(in: 0..<n) == boundaries, "UTF-16 boundaries")
+        guard let coordinates = storage.utf16Coordinates() else {
+            preconditionFailure("Missing UTF-16 coordinate map")
+        }
+        check(coordinates.count == n && coordinates.utf16Count == boundaries.last!, "UTF-16 coordinate lengths")
+        for i in 0...n {
+            let range = i..<n
+            let utf16Range = boundaries[i]..<boundaries.last!
+            check(coordinates.utf16Range(for: range) == utf16Range, "UTF-16 coordinate conversion")
+            check(coordinates.exactRange(forUTF16: utf16Range) == range, "Exact reverse conversion")
+        }
+        for offset in 0...boundaries.last! {
+            let floor = boundaries.lastIndex(where: { $0 <= offset })!
+            let ceil = boundaries.firstIndex(where: { $0 >= offset })!
+            let point = coordinates.boundary(atUTF16: offset)
+            check(point?.before == floor && point?.after == ceil, "UTF-16 boundary")
+            check(coordinates.coveringRange(forUTF16: offset..<offset) == ceil..<ceil, "Empty UTF-16 range")
+            let exact: Range<Int>? = floor == ceil ? floor..<floor : nil
+            check(coordinates.exactRange(forUTF16: offset..<offset) == exact, "Exact UTF-16 point")
+            if offset < boundaries.last! {
+                let end = boundaries.firstIndex(where: { $0 >= offset + 1 })!
+                check(coordinates.coveringRange(forUTF16: offset..<(offset + 1)) == floor..<end,
+                      "Covering UTF-16 range")
+            }
+        }
+        check(coordinates.utf16Range(for: -1..<0) == nil, "Reject invalid grapheme range")
+        check(coordinates.boundary(atUTF16: coordinates.utf16Count + 1) == nil, "Reject invalid UTF-16 offset")
+
         for i in 0...n {
             let expected = boundaries[i...].map { $0 - boundaries[i] }
             check(storage.utf16Boundaries(in: i..<n) == expected, "Relative UTF-16 boundaries")
@@ -297,6 +324,82 @@ struct KIndexedStorageTests {
               "Both observers receive the same editing origin")
     }
 
+    // Foundationの実正規表現と実KTextStorageを組み合わせた回帰試験。
+    static func testSearch(_ storage: KTextStorage, observer: Observer) throws {
+        func engine(_ pattern: String, replacement: String? = nil,
+                    regex: Bool = true, ignoreCase: Bool = false) throws -> KSearchEngine {
+            try KSearchEngine(entry: KSearchEntry(searchString: pattern, replaceString: replacement,
+                                                  useRegex: regex, ignoreCase: ignoreCase))
+        }
+
+        reset(storage, to: "A👩🏽‍💻e\u{301}字\n🇯🇵Z", observer: observer)
+        let hit = try engine("字", regex: false)
+        check(hit.search(in: storage, anchorRange: 0..<0, direction: .forward) == 3..<4,
+              "Forward search after extended graphemes")
+        check(hit.search(in: storage, anchorRange: storage.count..<storage.count, direction: .backward) == 3..<4,
+              "Backward search after extended graphemes")
+        check(hit.allMatches(in: storage, range: 0..<storage.count) == [3..<4],
+              "Indexed match list")
+        check(hit.containsMatch(in: storage, range: 3..<4), "Exact match within subrange")
+        check(!hit.containsMatch(in: storage, range: 0..<3), "No match outside subrange")
+        check(hit.allMatches(in: storage, range: -1..<0) == nil, "Invalid search range")
+
+        // SwiftのCharacterの実装差によらず、文書内の実座標を返す。
+        let prefix = "क्" + "ष" + "👩‍💻"
+        let prefixCount = try KIndexedString(prefix).count
+        reset(storage, to: prefix + "Z", observer: observer)
+        let z = try engine("z", regex: false, ignoreCase: true)
+        check(z.allMatches(in: storage, range: 0..<storage.count) == [prefixCount..<(prefixCount + 1)],
+              "Unicode version independent coordinate")
+
+        // 内部で一致しても別の書記素に拡張せず、次の選択可能な一致を返す。
+        reset(storage, to: "e\u{301}\n\u{301}x", observer: observer)
+        let mark = try engine("\u{301}", replacement: "", regex: false)
+        check(mark.search(in: storage, anchorRange: 0..<0, direction: .forward) == 2..<3,
+              "Skip partial-cluster match, find next full cluster")
+        check(mark.search(in: storage, anchorRange: 2..<2, direction: .backward) == nil,
+              "Partial-cluster match is not selectable")
+        check(mark.allMatches(in: storage, range: 0..<storage.count) == [2..<3], "Full-cluster matches only")
+        guard let partial = mark.replaceAll(in: storage, range: 0..<1) else {
+            preconditionFailure("Partial replacement")
+        }
+        check(partial.count == 1 && sameBytes(partial.string, "e"), "Regex preserves partial-match replacement")
+        guard let edit = storage.replaceStringWithResult(in: 0..<1, with: partial.string,
+                                                          origin: ObjectIdentifier(observer)) else {
+            preconditionFailure("Apply partial replacement")
+        }
+        check(edit.coordinates.insertedRange == 0..<1, "Replacement selection")
+        try verify(storage, source: "e\n\u{301}x")
+        check(storage.undo(), "Undo search replacement")
+        try verify(storage, source: "e\u{301}\n\u{301}x")
+
+        reset(storage, to: "😀x😀x", observer: observer)
+        let zero = try engine("(?=x)")
+        check(zero.allMatches(in: storage, range: 0..<storage.count) == [1..<1, 3..<3],
+              "Zero-width match coordinates")
+        check(zero.searchAdvancingIfNeeded(in: storage, anchorRange: 1..<1, direction: .forward) == 3..<3,
+              "Advance past zero-width match")
+
+        // 置換対象のスライスはlibkindstringから直接取得し、境界が変化した場合も検証。
+        reset(storage, to: "👩💻A12Z", observer: observer)
+        let group = try engine("([A-Z])([0-9]+)", replacement: "$2$1")
+        guard let result = group.replaceAll(in: storage, range: 2..<5) else {
+            preconditionFailure("Capture replacement")
+        }
+        check(result.count == 1 && result.string == "12A", "Capture replacement in indexed subrange")
+        check(storage.replaceString(in: 2..<5, with: result.string), "Apply capture replacement")
+        try verify(storage, source: "👩💻12AZ")
+        let join = try engine("💻", replacement: "\u{200D}💻", regex: false)
+        guard let joined = join.replaceAll(in: storage, range: 1..<2),
+              let joinedEdit = storage.replaceStringWithResult(in: 1..<2, with: joined.string,
+                                                               origin: ObjectIdentifier(observer)) else {
+            preconditionFailure("Joined emoji replacement")
+        }
+        check(joined.count == 1 && joinedEdit.coordinates.insertedRange == 0..<1,
+              "Replacement merges surrounding clusters")
+        try verify(storage, source: "👩‍💻12AZ")
+    }
+
     static func main() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "Ganpi-stage4b-" + UUID().uuidString, isDirectory: true)
@@ -434,6 +537,7 @@ struct KIndexedStorageTests {
         try testEdit(storage, observer: observer, source: "\u{301}a\n字", range: 0..<4,
                      replacement: "    \u{301}a\n    字")
         try testSharedUndo(storage, observer: observer)
+        try testSearch(storage, observer: observer)
 
         // ランダムな編集位置を使って、毎回全文再分割した結果との一致とUndo/Redoを検証。
         var rng: UInt64 = 0x4B01
@@ -452,6 +556,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 5b-2 indexed paragraph action and storage tests passed. (\(checks) checks)")
+        print("All Stage 5c-1 indexed search and storage tests passed. (\(checks) checks)")
     }
 }
