@@ -28,7 +28,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
         case phpSingleQuote
         case phpDoubleQuote
         case phpBacktick
-        case phpHeredoc(label: [UInt8], isNowdoc: Bool)
+        case phpHeredoc(label: [UInt8], length: Int, isNowdoc: Bool)
     }
 
     private struct KLineInfo {
@@ -38,6 +38,13 @@ final class KSyntaxParserPhp: KSyntaxParser {
     // MARK: - Properties
 
     private var _lines: [KLineInfo] = []
+    private let _identifierBytes = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
+    private let _spaceBytes = [FC.space, FC.tab]
+    private let _decimalDigits = Array("0123456789_".utf8)
+    private let _hexDigits = Array("0123456789abcdefABCDEF_".utf8)
+    private let _binaryDigits = Array("01_".utf8)
+    private let _octalDigits = Array("01234567_".utf8)
+    private lazy var _keywordTexts = keywords.map { String(decoding: $0, as: UTF8.self) }
 
     // MARK: - Init
 
@@ -93,7 +100,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
         if paintRange.isEmpty { return [] }
 
         let startState: KEndState = (lineIndex > 0) ? _lines[lineIndex - 1].endState : .html
-        let keywordCatalog = keywords   // [[UInt8]]（loadKeywordsで正規化済み）
+        let keywordCatalog = _keywordTexts
 
         var spans: [KAttributedSpan] = []
         spans.reserveCapacity(24)
@@ -114,32 +121,25 @@ final class KSyntaxParserPhp: KSyntaxParser {
     }
 
     override func wordRange(at index: Int) -> Range<Int>? {
-        // completion は [A-Za-z_][A-Za-z0-9_]* を前提にする。
+        // completion の単語はASCII識別子文字と非ASCII文字から成る。
         // `$foo` の場合は '$' を除いた foo を返す。
-        let skeleton = storage.skeletonString
-        let n = skeleton.count
-        if n == 0 { return nil }
-        if index < 0 || index > n { return nil }
+        let n = storage.count
+        guard index >= 0, index <= n, n > 0 else { return nil }
 
         var p: Int? = nil
-        if index < n, skeleton[index].isIdentPartAZ09_ { p = index }
-        if p == nil, index > 0, skeleton[index - 1].isIdentPartAZ09_ { p = index - 1 }
+        if index < n, isIdentifierPart(at: index) { p = index }
+        if p == nil, index > 0, isIdentifierPart(at: index - 1) { p = index - 1 }
         guard let pos = p else { return nil }
 
-        var left = pos
-        while left > 0, skeleton[left - 1].isIdentPartAZ09_ { left -= 1 }
-        if !skeleton[left].isIdentStartAZ_ { return nil }
-
-        var right = pos + 1
-        while right < n, skeleton[right].isIdentPartAZ09_ { right += 1 }
-
+        let left = storage.skip(in: 0..<pos, allowed: _identifierBytes,
+                                includeNonASCII: true, direction: .backward)?.lowerBound ?? pos
+        guard isIdentifierStart(at: left) else { return nil }
+        let right = skipIdentifier(from: pos + 1, to: n)
         return left..<right
     }
-    
+
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let count = bytes.count
+        let count = storage.count
         if count == 0 { return [] }
 
         let scanRange: Range<Int> = {
@@ -155,19 +155,20 @@ final class KSyntaxParserPhp: KSyntaxParser {
         ensureUpToDate(for: scanRange)
 
         // ローカル関数は最小限
-        func lowerAscii(_ b: UInt8) -> UInt8 {
+        func lowerAscii(_ b: UInt8?) -> UInt8? {
+            guard let b else { return nil }
             if b >= 0x41 && b <= 0x5A { return b + 0x20 }
             return b
         }
 
         func matchWordCI(_ word: [UInt8], at index: Int, end: Int) -> Bool {
             if index + word.count > end { return false }
-            if index > scanRange.lowerBound, bytes[index - 1].isIdentPartAZ09_ { return false }
+            if index > scanRange.lowerBound, isIdentifierPart(at: index - 1) { return false }
             for i in 0..<word.count {
-                if lowerAscii(bytes[index + i]) != word[i] { return false }
+                if lowerAscii(storage.ascii(at: index + i)) != word[i] { return false }
             }
             let right = index + word.count
-            if right < end, bytes[right].isIdentPartAZ09_ { return false }
+            if right < end, isIdentifierPart(at: right) { return false }
             return true
         }
 
@@ -189,57 +190,54 @@ final class KSyntaxParserPhp: KSyntaxParser {
         let end = scanRange.upperBound
 
         while i < end {
-            let b = bytes[i]
+            let b = storage.ascii(at: i)
 
             switch mode {
             case .html:
+                guard let open = storage.find("<?", in: i..<end, direction: .forward)?.lowerBound else {
+                    return items
+                }
                 // <?xml は除外（短縮タグ誤認回避）
-                if b == FC.lt, i + 1 < end, bytes[i + 1] == FC.question {
-                    if i + 4 < end {
-                        let b2 = lowerAscii(bytes[i + 2])
-                        let b3 = lowerAscii(bytes[i + 3])
-                        let b4 = lowerAscii(bytes[i + 4])
-                        if b2 == 0x78 && b3 == 0x6D && b4 == 0x6C { // xml
-                            i += 2
-                            continue
-                        }
-                    }
-                    mode = .php
-                    i += 2
+                if open + 4 < end,
+                   lowerAscii(storage.ascii(at: open + 2)) == 0x78,
+                   lowerAscii(storage.ascii(at: open + 3)) == 0x6D,
+                   lowerAscii(storage.ascii(at: open + 4)) == 0x6C {
+                    i = open + 2
                     continue
                 }
-                i += 1
+                mode = .php
+                i = open + 2
 
             case .lineComment:
-                if b == FC.lf { mode = .php }
-                i += 1
+                guard let lf = storage.scan(in: i..<end, targets: [FC.lf], escape: nil)?.index else {
+                    return items
+                }
+                mode = .php
+                i = lf + 1
 
             case .blockComment:
-                if b == FC.asterisk, i + 1 < end, bytes[i + 1] == FC.slash {
-                    mode = .php
-                    i += 2
-                    continue
+                guard let close = storage.find("*/", in: i..<end, direction: .forward) else {
+                    return items
                 }
-                i += 1
+                mode = .php
+                i = close.upperBound
 
-            case .sQuote:
-                if b == FC.backSlash { i = min(i + 2, end); continue }
-                if b == FC.singleQuote { mode = .php }
-                i += 1
-
-            case .dQuote:
-                if b == FC.backSlash { i = min(i + 2, end); continue }
-                if b == FC.doubleQuote { mode = .php }
-                i += 1
-
-            case .backtick:
-                if b == FC.backSlash { i = min(i + 2, end); continue }
-                if b == FC.backtick { mode = .php }
-                i += 1
+            case .sQuote, .dQuote, .backtick:
+                let quote: UInt8
+                switch mode {
+                case .sQuote: quote = FC.singleQuote
+                case .dQuote: quote = FC.doubleQuote
+                default: quote = FC.backtick
+                }
+                guard let close = storage.scan(in: i..<end, targets: [quote], escape: FC.backSlash)?.index else {
+                    return items
+                }
+                mode = .php
+                i = close + 1
 
             case .php:
                 // ?> で HTMLへ
-                if b == FC.question, i + 1 < end, bytes[i + 1] == FC.gt {
+                if b == FC.question, i + 1 < end, storage.ascii(at: i + 1) == FC.gt {
                     mode = .html
                     i += 2
                     continue
@@ -248,7 +246,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 // コメント/文字列（軽量版）
                 if b == FC.numeric { mode = .lineComment; i += 1; continue } // '#'
                 if b == FC.slash, i + 1 < end {
-                    let b1 = bytes[i + 1]
+                    let b1 = storage.ascii(at: i + 1)
                     if b1 == FC.slash { mode = .lineComment; i += 2; continue }
                     if b1 == FC.asterisk { mode = .blockComment; i += 2; continue }
                 }
@@ -261,19 +259,17 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 if b == FC.rightBrace { braceDepth = max(0, braceDepth - 1); i += 1; continue }
 
                 // キーワード検出
-                if b.isIdentStartAZ_ {
+                if isIdentifierStart(at: i) {
                     // namespace Foo\Bar;
                     if matchWordCI(wNamespace, at: i, end: end) {
                         var p = i + wNamespace.count
-                        p = skeleton.skipSpaces(from: p, to: end)
-                        if p < end, bytes[p] == FC.backSlash { p += 1 }
-                        if p < end, bytes[p].isIdentStartAZ_ {
-                            var q = p + 1
-                            while q < end {
-                                let c = bytes[q]
-                                if c.isIdentPartAZ09_ { q += 1; continue }
-                                if c == FC.backSlash, q + 1 < end, bytes[q + 1].isIdentStartAZ_ { q += 2; continue }
-                                break
+                        p = skipSpaces(from: p, to: end)
+                        if p < end, storage.ascii(at: p) == FC.backSlash { p += 1 }
+                        if p < end, isIdentifierStart(at: p) {
+                            var q = skipIdentifier(from: p + 1, to: end)
+                            while q + 1 < end, storage.ascii(at: q) == FC.backSlash,
+                                  isIdentifierStart(at: q + 1) {
+                                q = skipIdentifier(from: q + 2, to: end)
                             }
                             items.append(KOutlineItem(kind: .module, nameRange: p..<q, level: braceDepth, isSingleton: false))
                         }
@@ -292,10 +288,9 @@ final class KSyntaxParserPhp: KSyntaxParser {
 
                     if let (kind, len) = kindWordLen {
                         var p = i + len
-                        p = skeleton.skipSpaces(from: p, to: end)
-                        if p < end, bytes[p].isIdentStartAZ_ {
-                            var q = p + 1
-                            while q < end, bytes[q].isIdentPartAZ09_ { q += 1 }
+                        p = skipSpaces(from: p, to: end)
+                        if p < end, isIdentifierStart(at: p) {
+                            let q = skipIdentifier(from: p + 1, to: end)
                             items.append(KOutlineItem(kind: kind, nameRange: p..<q, level: braceDepth, isSingleton: false))
                         }
                         i += len
@@ -305,18 +300,17 @@ final class KSyntaxParserPhp: KSyntaxParser {
                     // function name(...) （無名 function(...) は除外）
                     if matchWordCI(wFunction, at: i, end: end) {
                         var p = i + wFunction.count
-                        p = skeleton.skipSpaces(from: p, to: end)
-                        if p < end, bytes[p] == FC.ampersand {
+                        p = skipSpaces(from: p, to: end)
+                        if p < end, storage.ascii(at: p) == FC.ampersand {
                             p += 1
-                            p = skeleton.skipSpaces(from: p, to: end)
+                            p = skipSpaces(from: p, to: end)
                         }
-                        if p < end, bytes[p] == FC.leftParen {
+                        if p < end, storage.ascii(at: p) == FC.leftParen {
                             i += wFunction.count
                             continue
                         }
-                        if p < end, bytes[p].isIdentStartAZ_ {
-                            var q = p + 1
-                            while q < end, bytes[q].isIdentPartAZ09_ { q += 1 }
+                        if p < end, isIdentifierStart(at: p) {
+                            let q = skipIdentifier(from: p + 1, to: end)
                             items.append(KOutlineItem(kind: .method, nameRange: p..<q, level: braceDepth, isSingleton: false))
                         }
                         i += wFunction.count
@@ -324,9 +318,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
                     }
 
                     // 識別子を飛ばす
-                    var q = i + 1
-                    while q < end, bytes[q].isIdentPartAZ09_ { q += 1 }
-                    i = q
+                    i = skipIdentifier(from: i + 1, to: end)
                     continue
                 }
 
@@ -338,9 +330,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let count = bytes.count
+        let count = storage.count
         if count == 0 { return (nil, nil) }
 
         let pos = max(0, min(index, count))
@@ -352,11 +342,6 @@ final class KSyntaxParserPhp: KSyntaxParser {
         let items = outline(in: nil)
         if items.isEmpty { return (nil, nil) }
 
-        func toString(_ r: Range<Int>) -> String {
-            if r.isEmpty { return "" }
-            return String(decoding: bytes[r], as: UTF8.self)
-        }
-
         var outer: String? = nil
         var inner: String? = nil
 
@@ -364,9 +349,9 @@ final class KSyntaxParserPhp: KSyntaxParser {
             if item.nameRange.lowerBound > pos { break }
             switch item.kind {
             case .module, .class:
-                outer = toString(item.nameRange)
+                outer = storage.string(in: item.nameRange)
             case .method:
-                inner = toString(item.nameRange)
+                inner = storage.string(in: item.nameRange)
             case .heading:
                 break
             }
@@ -375,6 +360,47 @@ final class KSyntaxParserPhp: KSyntaxParser {
             return ("\(o) :: ", i)
         }
         return (outer, inner)
+    }
+
+    // MARK: - Private (scanning utilities)
+
+    // PHPの従来の非ASCII識別子の扱いを維持する（CRLFは含めない）。
+    private func isIdentifierStart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentStartAZ_ }
+        return isNonASCII(at: index)
+    }
+
+    private func isIdentifierPart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentPartAZ09_ }
+        return isNonASCII(at: index)
+    }
+
+    private func isNonASCII(at index: Int) -> Bool {
+        guard index >= 0, index < storage.count else { return false }
+        return storage.skip(in: index..<(index + 1), allowed: [],
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func skipIdentifier(from start: Int, to end: Int) -> Int {
+        return storage.skip(in: start..<end, allowed: _identifierBytes,
+                            includeNonASCII: true, direction: .forward)?.upperBound ?? start
+    }
+
+    private func skipSpaces(from start: Int, to end: Int) -> Int {
+        return storage.skip(in: start..<end, allowed: _spaceBytes,
+                            includeNonASCII: false, direction: .forward)?.upperBound ?? start
+    }
+
+    private func matchesKeyword(in range: Range<Int>, keywords: [String]) -> Bool {
+        var lo = 0
+        var hi = keywords.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let cmp = storage.compare(range, with: keywords[mid]) else { return false }
+            if cmp == 0 { return true }
+            if cmp < 0 { hi = mid } else { lo = mid + 1 }
+        }
+        return false
     }
 
     // MARK: - Private (scan)
@@ -415,60 +441,52 @@ final class KSyntaxParserPhp: KSyntaxParser {
     private func parseLine(
         lineRange: Range<Int>,
         startState: KEndState,
-        keywords: [[UInt8]]?,
+        keywords: [String]?,
         emit: (Range<Int>, KFunctionalColor) -> Void
     ) -> KEndState {
 
         if lineRange.isEmpty { return startState }
-
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
 
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
         var state = startState
 
         @inline(__always)
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
+        func isSpaceOrTab(_ b: UInt8?) -> Bool { b == FC.space || b == FC.tab }
 
         @inline(__always)
         func skipIndent(_ from: Int) -> Int {
-            return skeleton.skipSpaces(from: from, to: end)
+            return skipSpaces(from: from, to: end)
         }
 
         @inline(__always)
         func scanToUnescapedQuote(_ quote: UInt8, from start: Int) -> Int? {
             if start >= end { return nil }
-            switch skeleton.scan(in: start..<end, targets: [quote], escape: FC.backSlash) {
-            case .hit(let index, _):
-                return index
-            case .notFound:
-                return nil
-            }
+            return storage.scan(in: start..<end, targets: [quote], escape: FC.backSlash)?.index
         }
 
         @inline(__always)
         func scanToBlockCommentEnd(from start: Int) -> Int? {
-            return skeleton.firstIndex(ofSequence: [FC.asterisk, FC.slash], in: start..<end)
+            return storage.find("*/", in: start..<end, direction: .forward)?.lowerBound
         }
 
         @inline(__always)
         func findPhpOpen(from start: Int) -> Int? {
-            return skeleton.firstIndex(ofSequence: [FC.lt, FC.question], in: start..<end)
+            return storage.find("<?", in: start..<end, direction: .forward)?.lowerBound
         }
 
         @inline(__always)
         func isPhpCloseTag(at index: Int) -> Bool {
             if index + 1 >= end { return false }
-            return bytes[index] == FC.question && bytes[index + 1] == FC.gt
+            return storage.ascii(at: index) == FC.question && storage.ascii(at: index + 1) == FC.gt
         }
 
         @inline(__always)
         func isXmlProcessingInstruction(at openIndex: Int) -> Bool {
             if openIndex + 4 >= end { return false }
-            let b2 = bytes[openIndex + 2]
-            let b3 = bytes[openIndex + 3]
-            let b4 = bytes[openIndex + 4]
+            let b2 = storage.ascii(at: openIndex + 2)
+            let b3 = storage.ascii(at: openIndex + 3)
+            let b4 = storage.ascii(at: openIndex + 4)
             let x = (b2 == 0x78 || b2 == 0x58) // x/X
             let m = (b3 == 0x6D || b3 == 0x4D) // m/M
             let l = (b4 == 0x6C || b4 == 0x4C) // l/L
@@ -477,72 +495,38 @@ final class KSyntaxParserPhp: KSyntaxParser {
 
         @inline(__always)
         func scanNumber(from start: Int) -> Int {
-            var j = start
-            if j >= end { return j }
-
-            func isDigitOrUnderscore(_ b: UInt8) -> Bool {
-                return b.isAsciiDigit || b == FC.underscore
+            func skipDigits(from index: Int, allowed: [UInt8]) -> Int {
+                return storage.skip(in: index..<end, allowed: allowed,
+                                    includeNonASCII: false, direction: .forward)?.upperBound ?? index
             }
 
-            if bytes[j] == 0x30, j + 1 < end { // '0'
-                let b1 = bytes[j + 1]
-                if b1 == 0x78 || b1 == 0x58 { // x/X
-                    j += 2
-                    while j < end {
-                        let b = bytes[j]
-                        if b.isAsciiDigit || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66) || b == FC.underscore {
-                            j += 1
-                            continue
-                        }
-                        break
-                    }
-                    return j
-                }
-                if b1 == 0x62 || b1 == 0x42 { // b/B
-                    j += 2
-                    while j < end {
-                        let b = bytes[j]
-                        if b == 0x30 || b == 0x31 || b == FC.underscore { j += 1; continue }
-                        break
-                    }
-                    return j
-                }
-                if b1 == 0x6F || b1 == 0x4F { // o/O
-                    j += 2
-                    while j < end {
-                        let b = bytes[j]
-                        if (b >= 0x30 && b <= 0x37) || b == FC.underscore { j += 1; continue }
-                        break
-                    }
-                    return j
+            if storage.ascii(at: start) == 0x30, start + 1 < end,
+               let prefix = storage.ascii(at: start + 1) {
+                switch prefix {
+                case 0x78, 0x58: return skipDigits(from: start + 2, allowed: _hexDigits)
+                case 0x62, 0x42: return skipDigits(from: start + 2, allowed: _binaryDigits)
+                case 0x6F, 0x4F: return skipDigits(from: start + 2, allowed: _octalDigits)
+                default: break
                 }
             }
 
-            while j < end, isDigitOrUnderscore(bytes[j]) { j += 1 }
-
-            if j + 1 < end, bytes[j] == FC.period, bytes[j + 1].isAsciiDigit {
-                j += 1
-                while j < end, isDigitOrUnderscore(bytes[j]) { j += 1 }
+            var j = skipDigits(from: start, allowed: _decimalDigits)
+            if j + 1 < end, storage.ascii(at: j) == FC.period,
+               storage.ascii(at: j + 1)?.isAsciiDigit == true {
+                j = skipDigits(from: j + 1, allowed: _decimalDigits)
             }
 
             if j < end {
-                let b = bytes[j]
-                if b == 0x65 || b == 0x45 { // e/E
+                let b = storage.ascii(at: j)
+                if b == 0x65 || b == 0x45 {
                     var k = j + 1
-                    if k < end, bytes[k] == FC.plus || bytes[k] == FC.minus { k += 1 }
-                    var hasDigit = false
-                    while k < end, isDigitOrUnderscore(bytes[k]) { hasDigit = true; k += 1 }
-                    if hasDigit { j = k }
+                    if k < end, storage.ascii(at: k) == FC.plus || storage.ascii(at: k) == FC.minus {
+                        k += 1
+                    }
+                    let last = skipDigits(from: k, allowed: _decimalDigits)
+                    if last > k { j = last }
                 }
             }
-
-            return j
-        }
-
-        @inline(__always)
-        func scanIdentifier(from start: Int) -> Int {
-            var j = start + 1
-            while j < end, bytes[j].isIdentPartAZ09_ { j += 1 }
             return j
         }
 
@@ -568,13 +552,13 @@ final class KSyntaxParserPhp: KSyntaxParser {
 
                 // open tag length
                 var openLen = 2 // "<?"
-                if open + 2 < end, bytes[open + 2] == FC.equals {
+                if open + 2 < end, storage.ascii(at: open + 2) == FC.equals {
                     openLen = 3 // "<?="
                 } else if open + 4 < end {
                     // <?php (case-insensitive)
-                    let b2 = bytes[open + 2]
-                    let b3 = bytes[open + 3]
-                    let b4 = bytes[open + 4]
+                    let b2 = storage.ascii(at: open + 2)
+                    let b3 = storage.ascii(at: open + 3)
+                    let b4 = storage.ascii(at: open + 4)
                     let p = (b2 == 0x70 || b2 == 0x50) // p/P
                     let h = (b3 == 0x68 || b3 == 0x48) // h/H
                     let p2 = (b4 == 0x70 || b4 == 0x50)
@@ -631,11 +615,12 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 emit(i..<end, .string)
                 return .phpBacktick
 
-            case .phpHeredoc(let label, _):
+            case .phpHeredoc(let label, let length, _):
                 let head = skipIndent(i)
-                if head + label.count <= end, skeleton.matchesPrefix(label, at: head) {
-                    let after = head + label.count
-                    if after == end || bytes[after] == FC.semicolon || isSpaceOrTab(bytes[after]) {
+                if head + length <= end,
+                   storage.compare(head..<(head + length), with: String(decoding: label, as: UTF8.self)) == 0 {
+                    let after = head + length
+                    if after == end || storage.ascii(at: after) == FC.semicolon || isSpaceOrTab(storage.ascii(at: after)) {
                         emit(i..<after, .string)
                         i = after
                         state = .phpNeutral
@@ -646,7 +631,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 return state
 
             case .phpNeutral:
-                let b = bytes[i]
+                let b = storage.ascii(at: i)
 
                 if isPhpCloseTag(at: i) {
                     emit(i..<(i + 2), .keyword)
@@ -656,7 +641,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 }
 
                 if isSpaceOrTab(b) {
-                    i += 1
+                    i = skipSpaces(from: i, to: end)
                     continue
                 }
 
@@ -667,7 +652,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
 
                 if b == FC.slash {
                     if i + 1 < end {
-                        let b1 = bytes[i + 1]
+                        let b1 = storage.ascii(at: i + 1)
                         if b1 == FC.slash {
                             emit(i..<end, .comment)
                             return .phpNeutral
@@ -728,18 +713,18 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 }
 
                 // heredoc / nowdoc: <<<LABEL / <<<'LABEL' / <<<"LABEL"
-                if b == FC.lt, (i + 2) < end, bytes[i + 1] == FC.lt, bytes[i + 2] == FC.lt {
-                    var j = i + 3
-                    j = skeleton.skipSpaces(from: j, to: end)
+                if b == FC.lt, (i + 2) < end, storage.ascii(at: i + 1) == FC.lt, storage.ascii(at: i + 2) == FC.lt {
+                    let j = skipSpaces(from: i + 3, to: end)
                     if j < end {
                         var isNowdoc = false
                         var labelStart = j
                         var labelEnd = j
 
-                        if bytes[j] == FC.singleQuote || bytes[j] == FC.doubleQuote {
-                            let q = bytes[j]
+                        if storage.ascii(at: j) == FC.singleQuote || storage.ascii(at: j) == FC.doubleQuote {
+                            // 上の条件で引用符であることを確認済み。
+                            let q = storage.ascii(at: j) == FC.singleQuote ? FC.singleQuote : FC.doubleQuote
                             let bodyStart = j + 1
-                            if bodyStart < end, let qpos = skeleton.firstIndex(of: q, in: bodyStart..<end) {
+                            if bodyStart < end, let qpos = storage.scan(in: bodyStart..<end, targets: [q], escape: nil)?.index {
                                 labelStart = bodyStart
                                 labelEnd = qpos
                                 isNowdoc = (q == FC.singleQuote)
@@ -748,20 +733,18 @@ final class KSyntaxParserPhp: KSyntaxParser {
                                 continue
                             }
                         } else {
-                            if !bytes[j].isIdentStartAZ_ {
+                            if !isIdentifierStart(at: j) {
                                 i += 3
                                 continue
                             }
                             labelStart = j
-                            j += 1
-                            while j < end, bytes[j].isIdentPartAZ09_ { j += 1 }
-                            labelEnd = j
+                            labelEnd = skipIdentifier(from: j + 1, to: end)
                         }
 
                         if labelEnd > labelStart {
-                            let labelBytes = Array(bytes[labelStart..<labelEnd])
+                            let labelBytes = Array(storage.string(in: labelStart..<labelEnd).utf8)
                             emit(i..<end, .string)
-                            return .phpHeredoc(label: labelBytes, isNowdoc: isNowdoc)
+                            return .phpHeredoc(label: labelBytes, length: labelEnd - labelStart, isNowdoc: isNowdoc)
                         }
                     }
                 }
@@ -769,9 +752,8 @@ final class KSyntaxParserPhp: KSyntaxParser {
                 if b == FC.dollar {
                     let start = i
                     var j = i + 1
-                    if j < end, bytes[j].isIdentStartAZ_ {
-                        j += 1
-                        while j < end, bytes[j].isIdentPartAZ09_ { j += 1 }
+                    if j < end, isIdentifierStart(at: j) {
+                        j = skipIdentifier(from: j + 1, to: end)
                         emit(start..<j, .variable)
                         i = j
                         continue
@@ -781,7 +763,7 @@ final class KSyntaxParserPhp: KSyntaxParser {
                     continue
                 }
 
-                if b.isAsciiDigit {
+                if b?.isAsciiDigit == true {
                     let start = i
                     let j = scanNumber(from: i)
                     if j > start {
@@ -791,11 +773,11 @@ final class KSyntaxParserPhp: KSyntaxParser {
                     }
                 }
 
-                if b.isIdentStartAZ_ {
+                if isIdentifierStart(at: i) {
                     let start = i
-                    let j = scanIdentifier(from: i)
+                    let j = skipIdentifier(from: i + 1, to: end)
                     let wordRange = start..<j
-                    if let keywords, skeleton.matches(words: keywords, in: wordRange) {
+                    if let keywords, matchesKeyword(in: wordRange, keywords: keywords) {
                         emit(wordRange, .keyword)
                     }
                     i = j
