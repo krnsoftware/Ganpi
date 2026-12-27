@@ -178,15 +178,14 @@ final class KSyntaxParserGo: KSyntaxParser {
 
     override func wordRange(at index: Int) -> Range<Int>? {
         let count = storage.count
-        let characters = storage.characterSlice
-        let base = characters.startIndex
         guard index >= 0, index <= count else { return nil }
 
         func isIdentifier(at position: Int, atStart: Bool) -> Bool {
             if let byte = storage.ascii(at: position) {
                 return atStart ? byte.isIdentStartAZ_ : byte.isIdentPartAZ09_
             }
-            return Self.isIdentifierCharacter(characters[base + position], atStart: atStart)
+            guard let character = storage[position] else { return false }
+            return Self.isIdentifierCharacter(character, atStart: atStart)
         }
 
         func containing(_ position: Int) -> Range<Int>? {
@@ -322,8 +321,8 @@ final class KSyntaxParserGo: KSyntaxParser {
             else { hi = mid }
         }
         let context = lo == 0 ? block.initialContext : block.changes[lo - 1].context
-        let outer = context.outer.flatMap { storage[$0].map { String($0) } }
-        let inner = context.inner.flatMap { storage[$0].map { String($0) } }
+        let outer = context.outer.flatMap { storage.stringIfValid(in: $0) }
+        let inner = context.inner.flatMap { storage.stringIfValid(in: $0) }
         return (outer, inner.map { (outer == nil ? "" : ".") + $0 + "()" })
     }
 
@@ -385,7 +384,7 @@ final class KSyntaxParserGo: KSyntaxParser {
             let inReceiver = state.phase == .receiver && state.delimiters.count == 1
             // 関数本体・型本体の内部では名前の文字列化を省く。
             let word: String? = token == .word && (atBoundary || inReceiver)
-                ? storage[range].map { String($0) } : nil
+                ? storage.stringIfValid(in: range) : nil
             let isName = word.map { !_reservedWords.contains($0) } ?? false
 
             if symbol == FC.semicolon, atBoundary {

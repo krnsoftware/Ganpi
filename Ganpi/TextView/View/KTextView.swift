@@ -2029,12 +2029,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
         guard let swiftRange = Range(range),
-              swiftRange.lowerBound >= 0, swiftRange.upperBound <= textStorage.count else {
+              let string = textStorage.stringIfValid(in: swiftRange) else {
             return nil
         }
 
         actualRange?.pointee = range
-        return NSAttributedString(string: textStorage.string(in: swiftRange))
+        return NSAttributedString(string: string)
     }
 
     func characterIndex(for point: NSPoint) -> Int {
@@ -4328,8 +4328,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     @IBAction func copy(_ sender: Any?) {
         if selectionRange.isEmpty { return }
         
-        guard selectionRange.lowerBound >= 0, selectionRange.upperBound <= textStorage.count else { return }
-        let selectedText = textStorage.string(in: selectionRange)
+        guard let selectedText = textStorage.stringIfValid(in: selectionRange) else { return }
         
         let buffer = KClipBoardBuffer.shared
         buffer.append()

@@ -14,9 +14,7 @@ extension KTextView {
     
     @IBAction func setSearchStringWithSelectedString(_ sender: Any?) {
         if selectionRange.isEmpty { NSSound.beep(); return }
-        let range = selectionRange
-        KSearchPanel.shared.searchString = range.lowerBound >= 0 && range.upperBound <= textStorage.count
-            ? textStorage.string(in: range) : ""
+        KSearchPanel.shared.searchString = textStorage.stringIfValid(in: selectionRange) ?? ""
     }
     
     @IBAction func searchNextAction(_ sender: Any?) {

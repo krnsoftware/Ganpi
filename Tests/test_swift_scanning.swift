@@ -10,7 +10,10 @@ enum KDirection: Int {
 protocol KTextStorageReadable: AnyObject {
     var count: Int { get }
     var characterSlice: ArraySlice<Character> { get }
-    subscript(_ range: Range<Int>) -> ArraySlice<Character>? { get }
+    subscript(_ range: Range<Int>) -> ArraySlice<Character>? { get } // 旧パーサー比較用
+    subscript(_ index: Int) -> Character? { get }
+    func stringIfValid(in range: Range<Int>) -> String?
+    func completionSnapshot() -> KCompletionSnapshot
     var skeletonString: KSkeletonString { get } // 旧パーサーとの比較試験にのみ使用。
     var hardLineCount: Int { get }
     func string(in range: Range<Int>) -> String
@@ -46,6 +49,20 @@ final class KTextStorage: KTextStorageReadable {
     subscript(_ range: Range<Int>) -> ArraySlice<Character>? {
         guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
         return _characters[range]
+    }
+
+    subscript(_ index: Int) -> Character? {
+        guard index >= 0, index < count else { return nil }
+        return _characters[index]
+    }
+
+    func stringIfValid(in range: Range<Int>) -> String? {
+        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
+        return string(in: range)
+    }
+
+    func completionSnapshot() -> KCompletionSnapshot {
+        KCompletionSnapshot(characters: characterSlice)
     }
 
     func string(in range: Range<Int>) -> String {
@@ -286,7 +303,7 @@ struct KSwiftScanningTests {
         let original = storage.characterSlice
         check(old.buildCompletionCatalog(bytes: bytes, minWordLength: 2, maxWordLength: 32,
                                          originalCharacters: original)
-              == new.buildCompletionCatalog(snapshot: KCompletionSnapshot(characters: original),
+              == new.buildCompletionCatalog(snapshot: storage.completionSnapshot(),
                                             minWordLength: 2, maxWordLength: 32), "Completion catalog mismatch")
     }
 

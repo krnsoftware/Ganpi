@@ -714,7 +714,7 @@ class KSyntaxParser {
         if _completionIsBuilding { return }
 
         // メインスレッドで不変スナップショットを確定する。候補生成はバックグラウンドで行う。
-        let snapshot = KCompletionSnapshot(characters: storage.characterSlice)
+        let snapshot = storage.completionSnapshot()
 
         _completionIsBuilding = true
         _completionIsDirty = false

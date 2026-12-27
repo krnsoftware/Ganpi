@@ -66,9 +66,7 @@ struct TextRangeRef: Hashable {
 protocol KTextStorageCommon: AnyObject {
     // basic.
     var count: Int { get }
-    var characterSlice: ArraySlice<Character> { get }
     subscript(index: Int) -> Character? { get }
-    subscript(range: Range<Int>) -> ArraySlice<Character>? { get }
     
     // propaties.
     var baseFont: NSFont { get }
@@ -100,6 +98,8 @@ protocol KTextStorageReadable: KTextStorageCommon {
     var caretWordSeparators: [UInt8] { get }
     
     func string(in range:Range<Int>) -> String
+    func stringIfValid(in range: Range<Int>) -> String?
+    func completionSnapshot() -> KCompletionSnapshot
 
     // 文字単位の検索・比較・字句走査。Skeletonの表現には依存しない。
     func ascii(at index: Int) -> UInt8?
@@ -304,8 +304,14 @@ final class KTextStorage: KTextStorageProtocol {
     }
     
     
+    // 現行実体の走査処理用。読み取りプロトコルには公開しない。
     var characterSlice: ArraySlice<Character> {
         _characters[_characters.indices]
+    }
+
+    // メインスレッドで取得し、編集後も内容が変わらないスナップショット。
+    func completionSnapshot() -> KCompletionSnapshot {
+        KCompletionSnapshot(characters: characterSlice)
     }
     
     var invisibleCharacters: KInvisibleCharacters? {
@@ -463,14 +469,10 @@ final class KTextStorage: KTextStorageProtocol {
         return _characters[index]
     }
     
-    subscript(range: Range<Int>) -> ArraySlice<Character>? {
-        guard range.lowerBound >= 0 && range.upperBound <= _characters.count else { return nil }
-        return _characters[range]
-    }
-    
-    subscript(string range: Range<Int>) -> String {
-        let clampedRange = range.clamped(to: 0..<_characters.count)
-        return String(_characters[clampedRange])
+    // 範囲をクランプせず、範囲外ならnilを返す。
+    func stringIfValid(in range: Range<Int>) -> String? {
+        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
+        return string(in: range)
     }
     
     func string(in range:Range<Int>) -> String {
@@ -643,7 +645,8 @@ final class KTextStorage: KTextStorageProtocol {
                           tabWidth: Int? = nil,
                           withoutColors: Bool = false) -> NSAttributedString? {
         // 1) Character slice
-        guard let slice = self[range] else { return nil }
+        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
+        let slice = _characters[range]
 
         // 2) 描画用バッファを作る。行頭の連続タブのみ残し、以降のタブをspaceに置換する。
         var buffer: [Character] = []

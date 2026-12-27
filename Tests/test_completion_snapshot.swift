@@ -1,4 +1,4 @@
-// 補完スナップショットの移行試験。Stage 2e-1のGo/Swiftパーサーと比較する。
+// Stage 2e-2の補完試験にStage 3bの読み取りAPI試験を追加。Stage 2e-1のGo/Swiftパーサーと比較する。
 import Foundation
 
 enum KDirection: Int {
@@ -9,7 +9,10 @@ enum KDirection: Int {
 protocol KTextStorageReadable: AnyObject {
     var count: Int { get }
     var characterSlice: ArraySlice<Character> { get }
-    subscript(_ range: Range<Int>) -> ArraySlice<Character>? { get }
+    subscript(_ range: Range<Int>) -> ArraySlice<Character>? { get } // 旧パーサー比較用
+    subscript(_ index: Int) -> Character? { get }
+    func stringIfValid(in range: Range<Int>) -> String?
+    func completionSnapshot() -> KCompletionSnapshot
     var skeletonString: KSkeletonString { get } // 旧パーサーとの比較試験にのみ使用。
     var hardLineCount: Int { get }
     func string(in range: Range<Int>) -> String
@@ -45,6 +48,20 @@ final class KTextStorage: KTextStorageReadable {
     subscript(_ range: Range<Int>) -> ArraySlice<Character>? {
         guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
         return _characters[range]
+    }
+
+    subscript(_ index: Int) -> Character? {
+        guard index >= 0, index < count else { return nil }
+        return _characters[index]
+    }
+
+    func stringIfValid(in range: Range<Int>) -> String? {
+        guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
+        return string(in: range)
+    }
+
+    func completionSnapshot() -> KCompletionSnapshot {
+        KCompletionSnapshot(characters: characterSlice)
     }
 
     func string(in range: Range<Int>) -> String {
@@ -197,7 +214,7 @@ struct KCompletionSnapshotTests {
     }
 
     static func catalog(_ parser: KSyntaxParser, min: Int = 1, max: Int = 64) -> [[UInt8]] {
-        parser.buildCompletionCatalog(snapshot: KCompletionSnapshot(characters: parser.storage.characterSlice),
+        parser.buildCompletionCatalog(snapshot: parser.storage.completionSnapshot(),
                                       minWordLength: min, maxWordLength: max)
     }
 
@@ -225,7 +242,7 @@ struct KCompletionSnapshotTests {
 
     static func explicitTests() {
         let storage = KTextStorage("alpha beta alpha 1number αfoo foo日本bar 日語")
-        let snapshot = KCompletionSnapshot(characters: storage.characterSlice)
+        let snapshot = storage.completionSnapshot()
         check(names(snapshot.defaultCatalog(minWordLength: 1, maxWordLength: 64)) == ["alpha", "beta", "number"],
               "Default ASCII catalog without fabricated words")
         check(names(snapshot.defaultCatalog(minWordLength: 5, maxWordLength: 5)) == ["alpha"],
@@ -247,7 +264,7 @@ struct KCompletionSnapshotTests {
         storage.replace(in: 0..<storage.count, with: "after")
         check(names(snapshot.defaultCatalog(minWordLength: 1, maxWordLength: 64)) == ["alpha", "beta", "number"],
               "Immutable pre-edit snapshot")
-        let after = KCompletionSnapshot(characters: storage.characterSlice)
+        let after = storage.completionSnapshot()
         check(names(after.defaultCatalog(minWordLength: 1, maxWordLength: 64)) == ["after"], "New snapshot")
         let crlf = KCompletionSnapshot(characters: Array("ab\r\ncd")[...])
         check(names(crlf.defaultCatalog(minWordLength: 1, maxWordLength: 64)) == ["ab", "cd"], "CRLF word boundary")
@@ -274,7 +291,7 @@ struct KCompletionSnapshotTests {
         var checks = 0
         func verify(_ source: String) {
             let storage = KTextStorage(source)
-            let snapshot = KCompletionSnapshot(characters: storage.characterSlice)
+            let snapshot = storage.completionSnapshot()
             let go = KSyntaxParserGo(storage: storage)
             let goLegacy = KSyntaxParserGoLegacy(storage: storage)
             let swift = KSyntaxParserSwift(storage: storage)
@@ -309,9 +326,88 @@ struct KCompletionSnapshotTests {
         return checks
     }
 
+    static func readingTests() -> Int {
+        var checks = 0
+        func verify(_ source: String) {
+            let storage = KTextStorage(source)
+            let snapshot = storage.completionSnapshot()
+            let n = storage.count
+            let go = KSyntaxParserGo(storage: storage)
+            let goLegacy = KSyntaxParserGoLegacy(storage: storage)
+            let swift = KSyntaxParserSwift(storage: storage)
+            let swiftLegacy = KSyntaxParserSwiftLegacy(storage: storage)
+            let originalBytes = storage.characterSlice.map { Array($0.utf8) }
+            check(snapshot.count == n, "Snapshot count")
+            checks += 1
+
+            for i in -1...(n + 1) {
+                let context = "\(String(reflecting: source)), position \(i)"
+                check(storage[i].map { Array($0.utf8) } ==
+                      (i >= 0 && i < n ? originalBytes[i] : nil), "Character: " + context)
+                check(go.wordRange(at: i) == goLegacy.wordRange(at: i), "Go word range: " + context)
+                check(swift.wordRange(at: i) == swiftLegacy.wordRange(at: i), "Swift word range: " + context)
+                checks += 3
+
+                let goContext = go.currentContext(at: i)
+                let goPrevious = goLegacy.currentContext(at: i)
+                check(goContext.outer == goPrevious.outer && goContext.inner == goPrevious.inner,
+                      "Go context: " + context)
+                let swiftContext = swift.currentContext(at: i)
+                let swiftPrevious = swiftLegacy.currentContext(at: i)
+                check(swiftContext.outer == swiftPrevious.outer && swiftContext.inner == swiftPrevious.inner,
+                      "Swift context: " + context)
+                checks += 2
+
+                for j in i...(n + 1) {
+                    let range = i..<j
+                    let old = storage[range].map { Array(String($0).utf8) }
+                    let actual = storage.stringIfValid(in: range).map { Array($0.utf8) }
+                    check(old == actual, "Strict string reading: \(context), range \(range)")
+                    checks += 1
+                }
+
+                if i >= 0 && i < n {
+                    check(Array(snapshot.character(at: i).utf8) == originalBytes[i], "Snapshot character: " + context)
+                    checks += 1
+                }
+            }
+
+            check(go.outline(in: nil) == goLegacy.outline(in: nil), "Go outline")
+            check(swift.outline(in: nil) == swiftLegacy.outline(in: nil), "Swift outline")
+            checks += 2
+
+            // storageへの書き込みで既に渡したスナップショットが変更されないこと。
+            storage.replace(in: 0..<n, with: "after")
+            check(snapshot.count == n && (0..<n).map { Array(snapshot.character(at: $0).utf8) } == originalBytes,
+                  "Immutable snapshot after replacement")
+            check(storage.completionSnapshot().count == 5, "Fresh snapshot after replacement")
+            checks += 2
+        }
+
+        let alphabet = ["a", "_", "1", "日", "α", "👩🏽‍💻", "e\u{301}", "\r\n", "\n", " ", "@", "`"]
+        func visit(_ prefix: String, depth: Int) {
+            verify(prefix)
+            if depth > 0 {
+                for token in alphabet { visit(prefix + token, depth: depth - 1) }
+            }
+        }
+        visit("", depth: 3)
+        for source in [
+            "type 日本 struct {\n x int\n}\nfunc (s *日本) メソッド() {}",
+            "struct 日本 {\n func メソッド() {}\n}",
+            "func e\u{301}() {\n let value = \"👩🏽‍💻\"\n}",
+            "a\u{0}b\r\n日\tα",
+            "type A struct {}\nfunc F() {\n /* comment */\n}",
+            "class Sample {\n func run() { let s = \"hello\" }\n}"
+        ] {
+            verify(source)
+        }
+        return checks
+    }
+
     static func main() {
         explicitTests()
-        let checks = differentialTests()
-        print("All Stage 2e-2 completion snapshot tests passed. (\(checks) differential checks)")
+        let checks = differentialTests() + readingTests()
+        print("All Stage 3b reading API and completion tests passed. (\(checks) differential checks)")
     }
 }

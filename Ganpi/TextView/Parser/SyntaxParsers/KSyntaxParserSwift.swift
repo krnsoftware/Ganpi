@@ -392,8 +392,8 @@ final class KSyntaxParserSwift: KSyntaxParser {
             else { hi = mid }
         }
         let context = lo == 0 ? block.initialContext : block.changes[lo - 1].context
-        let outer = context.outer.flatMap { storage[$0].map { String($0) } }
-        let inner = context.inner.flatMap { storage[$0].map { String($0) } }
+        let outer = context.outer.flatMap { storage.stringIfValid(in: $0) }
+        let inner = context.inner.flatMap { storage.stringIfValid(in: $0) }
         // ステータスバーは outer と inner をそのまま連結する。
         return (outer, inner.map { (outer == nil ? "" : ".") + $0 + "()" })
     }
