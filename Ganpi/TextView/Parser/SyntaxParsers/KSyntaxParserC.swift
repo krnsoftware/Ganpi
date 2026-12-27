@@ -15,7 +15,17 @@ final class KSyntaxParserC: KSyntaxParser {
 
     // 先頭から解析済みの物理行の行末状態を保持する。
     private var _lineStates: [KEndState] = []
-    private static let _includeWords = [Array("include".utf8), Array("include_next".utf8)]
+    private static let _includeWords = ["include", "include_next"]
+    private static let _identifierBytes = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".utf8)
+    private static let _numberBytes = _identifierBytes + [FC.period]
+    private static let _whitespaceBytes = [FC.space, FC.tab, FC.cr, 0x0B, 0x0C]
+    private static let _spaceBytes = [FC.space, FC.tab]
+
+    // 基底クラスの予約語リストはUTF-8バイト列順に整列済み。
+    // 従来どおりCパーサーで着色する予約語は単独ASCII文字からなるものに限定する。
+    private lazy var _keywordStrings = keywords
+        .filter { $0.allSatisfy { $0 < 0x80 } }
+        .map { String(decoding: $0, as: UTF8.self) }
 
     init(storage: KTextStorageReadable) {
         super.init(storage: storage, type: .c)
@@ -72,7 +82,6 @@ final class KSyntaxParserC: KSyntaxParser {
 
     private func parseLine(_ lineRange: Range<Int>, startState: KEndState,
                            emit: ((Range<Int>, KFunctionalColor) -> Void)?) -> KEndState {
-        let skeleton = storage.skeletonString
         let end = lineRange.upperBound
         var i = lineRange.lowerBound
         var state = startState
@@ -81,20 +90,20 @@ final class KSyntaxParserC: KSyntaxParser {
 
         // コメントはエスケープなし・入れ子なしで終端を探す。
         func scanBlockComment(from index: Int) -> Int {
-            if let close = skeleton.firstIndex(ofSequence: [FC.asterisk, FC.slash],
-                                               in: index..<end) {
+            if let close = storage.find("*/", in: index..<end, direction: .forward) {
                 state = .neutral
-                return close + 2
+                return close.upperBound
             }
             state = .blockComment
             return end
         }
 
         // 通常の文字列と文字定数は物理行末で打ち切る。
-        func scanQuoted(at index: Int) -> Int {
-            if case .found(let next) = skeleton.skipQuotedInLine(for: skeleton[index],
-                                                                in: index..<end) {
-                return next
+        func scanQuoted(at index: Int, quote: UInt8) -> Int {
+            if let result = storage.scan(in: (index + 1)..<end,
+                                         targets: [quote, FC.lf], escape: FC.backSlash),
+               result.ascii == quote {
+                return result.index + 1
             }
             return end
         }
@@ -108,19 +117,19 @@ final class KSyntaxParserC: KSyntaxParser {
                 continue
             }
 
-            let byte = skeleton[i]
-            if byte == FC.space || byte == FC.tab || byte == FC.cr
-                || byte == 0x0B || byte == 0x0C {
-                i += 1
+            let byte = storage.ascii(at: i)
+            if let byte, Self._whitespaceBytes.contains(byte) {
+                i = max(i + 1, skip(from: i, to: end, allowed: Self._whitespaceBytes))
                 continue
             }
 
             if byte == FC.slash, i + 1 < end {
-                if skeleton[i + 1] == FC.slash {
+                let next = storage.ascii(at: i + 1)
+                if next == FC.slash {
                     emit?(i..<end, .comment)
                     return .neutral
                 }
-                if skeleton[i + 1] == FC.asterisk {
+                if next == FC.asterisk {
                     i = scanBlockComment(from: i + 2)
                     emit?(start..<i, .comment)
                     continue
@@ -129,11 +138,10 @@ final class KSyntaxParserC: KSyntaxParser {
 
             // 行頭のプリプロセッサ指令。コメントは空白と同様に扱う。
             if atLineHead, byte == FC.numeric {
-                let wordStart = skeleton.skipSpaces(from: i + 1, to: end)
-                i = wordStart
-                while i < end, skeleton[i].isIdentPartAZ09_ { i += 1 }
+                let wordStart = skip(from: i + 1, to: end, allowed: Self._spaceBytes)
+                i = skip(from: wordStart, to: end, allowed: Self._identifierBytes, includeNonASCII: true)
                 let wordRange = wordStart..<i
-                expectsHeader = skeleton.matches(words: Self._includeWords, in: wordRange)
+                expectsHeader = matches(words: Self._includeWords, in: wordRange)
                 emit?(start..<i, .keyword)
                 atLineHead = false
                 continue
@@ -143,49 +151,50 @@ final class KSyntaxParserC: KSyntaxParser {
 
             // #include <...> は文字列として扱う。
             if expectsHeader, byte == FC.lt {
-                i = skeleton.firstIndex(of: FC.gt, in: (i + 1)..<end).map { $0 + 1 } ?? end
+                i = storage.scan(in: (i + 1)..<end, targets: [FC.gt], escape: nil)
+                    .map { $0.index + 1 } ?? end
                 emit?(start..<i, .string)
                 expectsHeader = false
                 continue
             }
             expectsHeader = false
 
-            if byte == FC.doubleQuote || byte == FC.singleQuote {
-                i = scanQuoted(at: i)
+            if let byte, byte == FC.doubleQuote || byte == FC.singleQuote {
+                i = scanQuoted(at: i, quote: byte)
                 emit?(start..<i, .string)
                 continue
             }
 
-            if byte.isAsciiDigit
-                || (byte == FC.period && i + 1 < end && skeleton[i + 1].isAsciiDigit) {
+            if byte?.isAsciiDigit == true
+                || (byte == FC.period && i + 1 < end && storage.ascii(at: i + 1)?.isAsciiDigit == true) {
                 i = scanNumber(from: i, to: end)
                 emit?(start..<i, .number)
                 continue
             }
 
-            if byte.isIdentStartAZ_ {
-                i += 1
-                while i < end, skeleton[i].isIdentPartAZ09_ { i += 1 }
+            if byte == nil || byte?.isIdentStartAZ_ == true {
+                // 従来の識別子走査と同様、非ASCII文字も一続きの語として扱う。
+                i = skip(from: i, to: end, allowed: Self._identifierBytes, includeNonASCII: true)
+                if i == start {
+                    // CRLF等、単独ASCIIでも非ASCIIでもないクラスタ。
+                    i += 1
+                    continue
+                }
 
                 // L"...", u"...", U"...", u8"..." 等の接頭辞も着色する。
-                if i < end, (skeleton[i] == FC.doubleQuote || skeleton[i] == FC.singleQuote) {
+                if i < end, let quote = storage.ascii(at: i),
+                   quote == FC.doubleQuote || quote == FC.singleQuote {
                     let isLiteralPrefix = (i == start + 1 && (byte == 0x4C || byte == 0x75 || byte == 0x55))
-                        || (i == start + 2 && byte == 0x75 && skeleton[start + 1] == 0x38)
+                        || (i == start + 2 && byte == 0x75 && storage.ascii(at: start + 1) == 0x38)
                     if isLiteralPrefix {
-                        i = scanQuoted(at: i)
+                        i = scanQuoted(at: i, quote: quote)
                         emit?(start..<i, .string)
                         continue
                     }
                 }
 
                 let wordRange = start..<i
-                // Skeletonの非ASCII代替文字による予約語への誤一致を避ける。
-                if let emit, skeleton.matches(words: keywords, in: wordRange),
-                   let original = storage[wordRange],
-                   original.allSatisfy({ character in
-                       character.unicodeScalars.count == 1
-                           && (character.unicodeScalars.first?.value ?? 128) < 128
-                   }) {
+                if let emit, matches(words: _keywordStrings, in: wordRange) {
                     emit(wordRange, .keyword)
                 }
                 continue
@@ -200,24 +209,19 @@ final class KSyntaxParserC: KSyntaxParser {
     // Cの前処理数値トークンに準じて、編集中の不完全な数値もまとめて着色する。
     // 基数、指数、接尾辞の妥当性検証は行わない。
     private func scanNumber(from start: Int, to end: Int) -> Int {
-        let skeleton = storage.skeletonString
         var i = start + 1
 
         while i < end {
-            let byte = skeleton[i]
-            if byte.isIdentPartAZ09_ || byte == FC.period {
-                // 非ASCIIの代替値 'a' を数値の一部として取り込まない。
-                if byte == 0x61, storage[i] != "a" { break }
-                i += 1
-                continue
-            }
-            // C23の桁区切り。
-            if byte == FC.singleQuote, i + 1 < end, skeleton[i + 1].isIdentPartAZ09_ {
+            i = skip(from: i, to: end, allowed: Self._numberBytes)
+            guard i < end, let byte = storage.ascii(at: i) else { break }
+
+            // C23の桁区切り。後続文字も真正ASCIIとして判定する。
+            if byte == FC.singleQuote, i + 1 < end, storage.ascii(at: i + 1)?.isIdentPartAZ09_ == true {
                 i += 1
                 continue
             }
             if byte == FC.plus || byte == FC.minus {
-                let previous = skeleton[i - 1]
+                let previous = storage.ascii(at: i - 1)
                 if previous == 0x65 || previous == 0x45 || previous == 0x70 || previous == 0x50 {
                     i += 1
                     continue
@@ -227,5 +231,27 @@ final class KSyntaxParserC: KSyntaxParser {
         }
 
         return i
+    }
+
+    private func skip(from index: Int, to end: Int, allowed: [UInt8], includeNonASCII: Bool = false) -> Int {
+        storage.skip(in: index..<end, allowed: allowed, includeNonASCII: includeNonASCII,
+                     direction: .forward)?.upperBound ?? index
+    }
+
+    // UTF-8バイト列順の二分探索。実際の文字列と完全一致する場合だけtrue。
+    private func matches(words: [String], in range: Range<Int>) -> Bool {
+        var lo = 0
+        var hi = words.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let order = storage.compare(range, with: words[mid]) else { return false }
+            if order == 0 { return true }
+            if order < 0 {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        return false
     }
 }
