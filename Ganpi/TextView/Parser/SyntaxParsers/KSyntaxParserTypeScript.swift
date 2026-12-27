@@ -41,24 +41,35 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
     private var _lines: [KLineInfo] = []
 
-    // Outline / currentContext 用（ASCII バイト列）
-    private let _tokenExport: [UInt8]     = Array("export".utf8)
-    private let _tokenDefault: [UInt8]    = Array("default".utf8)
-    private let _tokenDeclare: [UInt8]    = Array("declare".utf8)
-    private let _tokenAsync: [UInt8]      = Array("async".utf8)
+    // Outline / currentContext 用（ASCII 文字列）
+    private let _tokenExport = "export"
+    private let _tokenDefault = "default"
+    private let _tokenDeclare = "declare"
+    private let _tokenAsync = "async"
 
-    private let _tokenFunction: [UInt8]   = Array("function".utf8)
-    private let _tokenClass: [UInt8]      = Array("class".utf8)
-    private let _tokenInterface: [UInt8]  = Array("interface".utf8)
-    private let _tokenType: [UInt8]       = Array("type".utf8)
-    private let _tokenEnum: [UInt8]       = Array("enum".utf8)
-    private let _tokenNamespace: [UInt8]  = Array("namespace".utf8)
-    private let _tokenModule: [UInt8]     = Array("module".utf8)
+    private let _tokenFunction = "function"
+    private let _tokenClass = "class"
+    private let _tokenInterface = "interface"
+    private let _tokenType = "type"
+    private let _tokenEnum = "enum"
+    private let _tokenNamespace = "namespace"
+    private let _tokenModule = "module"
 
-    private let _tokenStatic: [UInt8]     = Array("static".utf8)
-    private let _tokenGet: [UInt8]        = Array("get".utf8)
-    private let _tokenSet: [UInt8]        = Array("set".utf8)
-    private let _tokenConstructor: [UInt8] = Array("constructor".utf8)
+    private let _tokenStatic = "static"
+    private let _tokenGet = "get"
+    private let _tokenSet = "set"
+    private let _tokenConstructor = "constructor"
+
+    private let _identifierBytes = Array(UInt8(0x41)...UInt8(0x5A))
+        + Array(UInt8(0x61)...UInt8(0x7A)) + Array(UInt8(0x30)...UInt8(0x39)) + [FC.underscore]
+    private let _alphaBytes = Array(UInt8(0x41)...UInt8(0x5A)) + Array(UInt8(0x61)...UInt8(0x7A))
+    private let _spaceBytes = [FC.space, FC.tab]
+    private let _decimalDigitBytes = Array(UInt8(0x30)...UInt8(0x39)) + [FC.underscore]
+    private let _hexDigitBytes = Array(UInt8(0x30)...UInt8(0x39))
+        + Array(UInt8(0x41)...UInt8(0x46)) + Array(UInt8(0x61)...UInt8(0x66)) + [FC.underscore]
+    private let _binaryDigitBytes: [UInt8] = [0x30, 0x31, FC.underscore]
+    private let _octalDigitBytes = Array(UInt8(0x30)...UInt8(0x37)) + [FC.underscore]
+    private lazy var _keywordTexts = keywords.map { String(decoding: $0, as: UTF8.self) }
 
     private let _lookbackLinesForAttributes: Int = 200
     private let _maxBackLinesForContext: Int = 1000
@@ -144,64 +155,87 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
         return spans
     }
 
+    // MARK: - 走査ユーティリティ
+
+    private func isNonASCII(at index: Int) -> Bool {
+        guard index >= 0, index < storage.count else { return false }
+        return storage.skip(in: index..<(index + 1), allowed: [],
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func isIdentifierStart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentStartAZ_ }
+        return isNonASCII(at: index)
+    }
+
+    private func isIdentifierPart(at index: Int) -> Bool {
+        if let byte = storage.ascii(at: index) { return byte.isIdentPartAZ09_ }
+        return isNonASCII(at: index)
+    }
+
+    private func skipIdentifier(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _identifierBytes,
+                     includeNonASCII: true, direction: .forward)?.upperBound ?? start
+    }
+
+    private func skipASCII(from start: Int, to end: Int, allowed: [UInt8]) -> Int {
+        storage.skip(in: start..<end, allowed: allowed,
+                     includeNonASCII: false, direction: .forward)?.upperBound ?? start
+    }
+
+    private func isSpaceOrTab(_ byte: UInt8?) -> Bool {
+        byte == FC.space || byte == FC.tab
+    }
+
+    private func skipSpaces(_ i: inout Int, _ end: Int) {
+        i = skipASCII(from: i, to: end, allowed: _spaceBytes)
+    }
+
+    private func matchWord(_ word: String, at i: Int, end: Int) -> Bool {
+        let m = word.count
+        guard m <= end - i, storage.compare(i..<(i + m), with: word) == 0 else { return false }
+        // 後ろが identifier 続きなら単語境界ではない。
+        return i + m == end || !isIdentifierPart(at: i + m)
+    }
+
+    private func parseIdentRange(after i0: Int, end: Int) -> Range<Int>? {
+        var i = i0
+        skipSpaces(&i, end)
+        guard i < end, isIdentifierStart(at: i) else { return nil }
+        return i..<skipIdentifier(from: i + 1, to: end)
+    }
+
+    private func matchesKeyword(in range: Range<Int>) -> Bool {
+        var lo = 0
+        var hi = _keywordTexts.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            guard let order = storage.compare(range, with: _keywordTexts[mid]) else { return false }
+            if order == 0 { return true }
+            if order < 0 { hi = mid } else { lo = mid + 1 }
+        }
+        return false
+    }
+
     override func wordRange(at index: Int) -> Range<Int>? {
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return nil }
 
         let i = max(0, min(index, n - 1))
-        let b = bytes[i]
-
-        // 単語構成は A-Z a-z 0-9 _ のみ（軽量エディタ方針）
-        if !b.isIdentPartAZ09_ { return nil }
-
-        var left = i
-        while left > 0, bytes[left - 1].isIdentPartAZ09_ { left -= 1 }
-
-        var right = i + 1
-        while right < n, bytes[right].isIdentPartAZ09_ { right += 1 }
-
-        if left >= right { return nil }
-        return left..<right
+        // 非ASCII識別子は従来の近似的な単語範囲を維持する。
+        guard isIdentifierPart(at: i) else { return nil }
+        let left = storage.skip(in: 0..<i, allowed: _identifierBytes,
+                                includeNonASCII: true, direction: .backward)?.lowerBound ?? i
+        return left..<skipIdentifier(from: i + 1, to: n)
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {     // range is ignored for now.
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
-        let n = bytes.count
+        let n = storage.count
         if n == 0 { return [] }
 
         ensureUpToDate(for: 0..<n)
 
         let lineCount = storage.hardLineCount
-
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func skipSpaces(_ i: inout Int, _ end: Int) {
-            while i < end, isSpaceOrTab(bytes[i]) { i += 1 }
-        }
-
-        func matchWord(_ word: [UInt8], at i: Int, end: Int) -> Bool {
-            let m = word.count
-            if i + m > end { return false }
-            if !bytes[i..<(i + m)].elementsEqual(word) { return false }
-            // 後ろが identifier 続きなら単語境界ではない
-            if i + m < end, bytes[i + m].isIdentPartAZ09_ { return false }
-            return true
-        }
-
-        func parseIdent(after i0: Int, end: Int) -> Range<Int>? {
-            var i = i0
-            skipSpaces(&i, end)
-            if i >= end { return nil }
-            if !bytes[i].isIdentStartAZ_ { return nil }
-            let start = i
-            i += 1
-            while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
-            if start >= i { return nil }
-            return start..<i
-        }
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(256)
@@ -224,13 +258,13 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             if i >= end { continue }
 
             // 先頭行の shebang はコメント扱い
-            if line == 0, (end - i) >= 2, bytes[i] == FC.numeric, bytes[i + 1] == FC.exclamation {
+            if line == 0, (end - i) >= 2, storage.ascii(at: i) == FC.numeric, storage.ascii(at: i + 1) == FC.exclamation {
                 continue
             }
 
             // 行頭コメント
-            if (end - i) >= 2, bytes[i] == FC.slash, bytes[i + 1] == FC.slash { continue }
-            if (end - i) >= 2, bytes[i] == FC.slash, bytes[i + 1] == FC.asterisk { continue }
+            if (end - i) >= 2, storage.ascii(at: i) == FC.slash, storage.ascii(at: i + 1) == FC.slash { continue }
+            if (end - i) >= 2, storage.ascii(at: i) == FC.slash, storage.ascii(at: i + 1) == FC.asterisk { continue }
 
             // prefix（export/default/declare/async）を飛ばす（繰り返し可）
             while true {
@@ -261,8 +295,8 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             if matchWord(_tokenFunction, at: i, end: end) {
                 i += _tokenFunction.count
                 skipSpaces(&i, end)
-                if i < end, bytes[i] == FC.asterisk { i += 1; skipSpaces(&i, end) } // function*
-                if let nameRange = parseIdent(after: i, end: end) {
+                if i < end, storage.ascii(at: i) == FC.asterisk { i += 1; skipSpaces(&i, end) } // function*
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .method, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
@@ -271,21 +305,21 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             // class / interface / enum
             if matchWord(_tokenClass, at: i, end: end) {
                 i += _tokenClass.count
-                if let nameRange = parseIdent(after: i, end: end) {
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .class, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
             }
             if matchWord(_tokenInterface, at: i, end: end) {
                 i += _tokenInterface.count
-                if let nameRange = parseIdent(after: i, end: end) {
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .class, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
             }
             if matchWord(_tokenEnum, at: i, end: end) {
                 i += _tokenEnum.count
-                if let nameRange = parseIdent(after: i, end: end) {
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .class, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
@@ -294,21 +328,21 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             // namespace / module / type
             if matchWord(_tokenNamespace, at: i, end: end) {
                 i += _tokenNamespace.count
-                if let nameRange = parseIdent(after: i, end: end) {
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .module, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
             }
             if matchWord(_tokenModule, at: i, end: end) {
                 i += _tokenModule.count
-                if let nameRange = parseIdent(after: i, end: end) {
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .module, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
             }
             if matchWord(_tokenType, at: i, end: end) {
                 i += _tokenType.count
-                if let nameRange = parseIdent(after: i, end: end) {
+                if let nameRange = parseIdentRange(after: i, end: end) {
                     items.append(KOutlineItem(kind: .module, nameRange: nameRange, level: 0, isSingleton: false))
                 }
                 continue
@@ -319,8 +353,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
     }
 
     override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
-        let skeleton = storage.skeletonString
-        let n = skeleton.count
+        let n = storage.count
         if n == 0 { return (nil, nil) }
 
         let clamped = max(0, min(index, n))
@@ -331,37 +364,10 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             ensureUpToDate(for: max(0, n - 1)..<n)
         }
 
-        let bytes = skeleton.bytes
         let caretLine = storage.lineIndex(at: clamped)
 
         var outerRange: Range<Int>? = nil
         var innerText: String? = nil
-
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func skipSpaces(_ i: inout Int, _ end: Int) {
-            while i < end, isSpaceOrTab(bytes[i]) { i += 1 }
-        }
-
-        func matchWord(_ word: [UInt8], at i: Int, end: Int) -> Bool {
-            let m = word.count
-            if i + m > end { return false }
-            if !bytes[i..<(i + m)].elementsEqual(word) { return false }
-            if i + m < end, bytes[i + m].isIdentPartAZ09_ { return false }
-            return true
-        }
-
-        func parseIdentRange(after i0: Int, end: Int) -> Range<Int>? {
-            var i = i0
-            skipSpaces(&i, end)
-            if i >= end { return nil }
-            if !bytes[i].isIdentStartAZ_ { return nil }
-            let start = i
-            i += 1
-            while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
-            if start >= i { return nil }
-            return start..<i
-        }
 
         func parseFunctionName(at p0: Int, end: Int) -> String? {
             var i = p0
@@ -379,7 +385,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             if matchWord(_tokenFunction, at: i, end: end) {
                 i += _tokenFunction.count
                 skipSpaces(&i, end)
-                if i < end, bytes[i] == FC.asterisk { i += 1; skipSpaces(&i, end) } // function*
+                if i < end, storage.ascii(at: i) == FC.asterisk { i += 1; skipSpaces(&i, end) } // function*
                 if let r = parseIdentRange(after: i, end: end) {
                     let name = storage.string(in: r)
                     return name + "()"
@@ -407,7 +413,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             var j = nameRange.upperBound
             skipSpaces(&j, end)
             if j >= end { return nil }
-            if bytes[j] != FC.leftParen { return nil }
+            if storage.ascii(at: j) != FC.leftParen { return nil }
 
             let name = storage.string(in: nameRange) + "()"
             return (isStatic ? "." : "#") + name
@@ -465,9 +471,9 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                 skipSpaces(&p, end)
                 if p < end {
                     // 行頭コメント
-                    if (end - p) >= 2, bytes[p] == FC.slash, bytes[p + 1] == FC.slash {
+                    if (end - p) >= 2, storage.ascii(at: p) == FC.slash, storage.ascii(at: p + 1) == FC.slash {
                         // skip
-                    } else if (end - p) >= 2, bytes[p] == FC.slash, bytes[p + 1] == FC.asterisk {
+                    } else if (end - p) >= 2, storage.ascii(at: p) == FC.slash, storage.ascii(at: p + 1) == FC.asterisk {
                         // skip
                     } else if innerText == nil {
                         innerText = parseFunctionName(at: p, end: end)
@@ -544,8 +550,6 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
         if lineRange.isEmpty { return startState }
 
-        let skeleton = storage.skeletonString
-        let bytes = skeleton.bytes
         let end = lineRange.upperBound
 
         func addSpan(_ range: Range<Int>, _ role: KFunctionalColor) {
@@ -555,114 +559,46 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             spans.append(makeSpan(range: clipped, role: role))
         }
 
-        func isSpaceOrTab(_ b: UInt8) -> Bool { b == FC.space || b == FC.tab }
-
-        func isEscapedInLine(at index: Int, lineStart: Int) -> Bool {
-            var esc = 0
-            var k = index - 1
-            while k >= lineStart, bytes[k] == FC.backSlash {
-                esc += 1
-                k -= 1
-            }
-            return (esc % 2) == 1
-        }
-
         func trailingBackslashIsOdd(lineStart: Int) -> Bool {
-            if end <= lineStart { return false }
-            let last = end - 1
-            if bytes[last] != FC.backSlash { return false }
-
-            var esc = 0
-            var k = last
-            while k >= lineStart, bytes[k] == FC.backSlash {
-                esc += 1
-                k -= 1
-            }
-            return (esc % 2) == 1
+            let suffix = storage.skip(in: lineStart..<end, allowed: [FC.backSlash],
+                                      includeNonASCII: false, direction: .backward)
+            return (suffix?.count ?? 0) % 2 == 1
         }
 
         func scanBlockComment(from start: Int) -> (closed: Bool, end: Int) {
-            var j = start
-            while j + 1 < end {
-                if bytes[j] == FC.asterisk && bytes[j + 1] == FC.slash {
-                    return (true, j + 2)
-                }
-                j += 1
+            if let closing = storage.find("*/", in: start..<end, direction: .forward) {
+                return (true, closing.upperBound)
             }
             return (false, end)
         }
 
-        func scanQuotedInLine(from start: Int, quote: UInt8, lineStart: Int) -> (closed: Bool, end: Int) {
-            var j = start + 1
-            while j < end {
-                if bytes[j] == quote, !isEscapedInLine(at: j, lineStart: lineStart) {
-                    return (true, j + 1)
-                }
-                j += 1
+        // 開きクォートの直後、または継続行の先頭から走査する。
+        func scanQuotedBody(from start: Int, quote: UInt8) -> (closed: Bool, end: Int) {
+            if let closing = storage.scan(in: start..<end, targets: [quote], escape: FC.backSlash) {
+                return (true, closing.index + 1)
             }
             return (false, end)
         }
 
-        // 文字列継続（開きクォートが前行）の場合：start から走査する
-        func scanQuotedBodyInLine(from start: Int, quote: UInt8, lineStart: Int) -> (closed: Bool, end: Int) {
-            var j = start
-            while j < end {
-                if bytes[j] == quote, !isEscapedInLine(at: j, lineStart: lineStart) {
-                    return (true, j + 1)
-                }
-                j += 1
-            }
-            return (false, end)
-        }
-
-        func scanBacktickInLine(from start: Int, lineStart: Int) -> (closed: Bool, end: Int) {
-            var j = start + 1
-            while j < end {
-                if bytes[j] == FC.backtick, !isEscapedInLine(at: j, lineStart: lineStart) {
-                    return (true, j + 1)
-                }
-                j += 1
-            }
-            return (false, end)
-        }
-
-        func scanBacktickBodyInLine(from start: Int, lineStart: Int) -> (closed: Bool, end: Int) {
-            var j = start
-            while j < end {
-                if bytes[j] == FC.backtick, !isEscapedInLine(at: j, lineStart: lineStart) {
-                    return (true, j + 1)
-                }
-                j += 1
-            }
-            return (false, end)
-        }
-
-        func scanRegexInLine(from start: Int, lineStart: Int) -> (closed: Bool, end: Int) {
+        func scanRegexInLine(from start: Int) -> (closed: Bool, end: Int) {
             var j = start + 1
             var inClass = 0
 
-            while j < end {
-                let c = bytes[j]
-
-                if c == FC.leftBracket, !isEscapedInLine(at: j, lineStart: lineStart) {
+            while let hit = storage.scan(in: j..<end, targets: [FC.leftBracket, FC.rightBracket, FC.slash],
+                                         escape: FC.backSlash) {
+                j = hit.index + 1
+                switch hit.ascii {
+                case FC.leftBracket:
                     inClass += 1
-                    j += 1
-                    continue
+                case FC.rightBracket:
+                    if inClass > 0 { inClass -= 1 }
+                case FC.slash:
+                    if inClass == 0 {
+                        return (true, skipASCII(from: j, to: end, allowed: _alphaBytes))
+                    }
+                default:
+                    break
                 }
-
-                if c == FC.rightBracket, inClass > 0, !isEscapedInLine(at: j, lineStart: lineStart) {
-                    inClass -= 1
-                    j += 1
-                    continue
-                }
-
-                if c == FC.slash, inClass == 0, !isEscapedInLine(at: j, lineStart: lineStart) {
-                    var k = j + 1
-                    while k < end, bytes[k].isAsciiAlpha { k += 1 } // flags
-                    return (true, k)
-                }
-
-                j += 1
             }
 
             return (false, end)
@@ -670,115 +606,78 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
         func isRegexStart(at slashIndex: Int, lineStart: Int) -> Bool {
             // コメントではないことは呼び出し側が保証
-            var p = slashIndex - 1
-            while p >= lineStart {
-                let b = bytes[p]
-                if isSpaceOrTab(b) { p -= 1; continue }
-
-                switch b {
-                case FC.leftParen, FC.leftBracket, FC.leftBrace,
-                     FC.comma, FC.colon, FC.semicolon,
-                     FC.equals,
-                     FC.question, FC.exclamation,
-                     FC.plus, FC.minus, FC.asterisk, FC.percent,
-                     FC.caret, FC.pipe, FC.ampersand, FC.tilde,
-                     FC.lt, FC.gt:
-                    return true
-                default:
-                    return false
-                }
+            let left = storage.skip(in: lineStart..<slashIndex, allowed: _spaceBytes,
+                                    includeNonASCII: false, direction: .backward)?.lowerBound ?? slashIndex
+            // 行頭は regex とみなす。
+            if left == lineStart { return true }
+            switch storage.ascii(at: left - 1) {
+            case FC.leftParen, FC.leftBracket, FC.leftBrace,
+                 FC.comma, FC.colon, FC.semicolon,
+                 FC.equals,
+                 FC.question, FC.exclamation,
+                 FC.plus, FC.minus, FC.asterisk, FC.percent,
+                 FC.caret, FC.pipe, FC.ampersand, FC.tilde,
+                 FC.lt, FC.gt:
+                return true
+            default:
+                return false
             }
-            // 行頭は regex とみなす
-            return true
         }
 
         func scanNumber(from start: Int) -> Int {
             var i = start
 
-            func isDigitOrUnderscore(_ b: UInt8) -> Bool {
-                b.isAsciiDigit || b == FC.underscore
-            }
-
             // .5 など
-            if bytes[i] == FC.period {
-                i += 1
-                while i < end, isDigitOrUnderscore(bytes[i]) { i += 1 }
+            if storage.ascii(at: i) == FC.period {
+                i = skipASCII(from: i + 1, to: end, allowed: _decimalDigitBytes)
                 // exponent
-                if i < end, bytes[i] == 0x65 || bytes[i] == 0x45 { // e/E
+                if i < end, storage.ascii(at: i) == 0x65 || storage.ascii(at: i) == 0x45 { // e/E
                     i += 1
-                    if i < end, bytes[i] == FC.plus || bytes[i] == FC.minus { i += 1 }
-                    while i < end, isDigitOrUnderscore(bytes[i]) { i += 1 }
+                    if i < end, storage.ascii(at: i) == FC.plus || storage.ascii(at: i) == FC.minus { i += 1 }
+                    i = skipASCII(from: i, to: end, allowed: _decimalDigitBytes)
                 }
                 return i
             }
 
             // 0x / 0b / 0o
-            if bytes[i] == 0x30, i + 1 < end { // '0'
-                let b1 = bytes[i + 1]
-                if b1 == 0x78 || b1 == 0x58 { // x/X
-                    i += 2
-                    while i < end {
-                        let b = bytes[i]
-                        if b == FC.underscore { i += 1; continue }
-                        if b.isAsciiDigit || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46) {
-                            i += 1
-                            continue
-                        }
-                        break
-                    }
-                    if i < end, bytes[i] == 0x6E { i += 1 } // n (bigint)
-                    return i
+            if storage.ascii(at: i) == 0x30, i + 1 < end {
+                let allowed: [UInt8]?
+                switch storage.ascii(at: i + 1) {
+                case 0x78, 0x58: allowed = _hexDigitBytes
+                case 0x62, 0x42: allowed = _binaryDigitBytes
+                case 0x6F, 0x4F: allowed = _octalDigitBytes
+                default: allowed = nil
                 }
-
-                if b1 == 0x62 || b1 == 0x42 { // b/B
-                    i += 2
-                    while i < end {
-                        let b = bytes[i]
-                        if b == FC.underscore { i += 1; continue }
-                        if b == 0x30 || b == 0x31 { i += 1; continue }
-                        break
-                    }
-                    if i < end, bytes[i] == 0x6E { i += 1 }
-                    return i
-                }
-
-                if b1 == 0x6F || b1 == 0x4F { // o/O
-                    i += 2
-                    while i < end {
-                        let b = bytes[i]
-                        if b == FC.underscore { i += 1; continue }
-                        if b >= 0x30 && b <= 0x37 { i += 1; continue }
-                        break
-                    }
-                    if i < end, bytes[i] == 0x6E { i += 1 }
+                if let allowed {
+                    i = skipASCII(from: i + 2, to: end, allowed: allowed)
+                    if i < end, storage.ascii(at: i) == 0x6E { i += 1 } // n (bigint)
                     return i
                 }
             }
 
             // decimal
-            while i < end, isDigitOrUnderscore(bytes[i]) { i += 1 }
+            i = skipASCII(from: i, to: end, allowed: _decimalDigitBytes)
 
             // fraction
-            if i < end, bytes[i] == FC.period {
-                i += 1
-                while i < end, isDigitOrUnderscore(bytes[i]) { i += 1 }
+            if i < end, storage.ascii(at: i) == FC.period {
+                i = skipASCII(from: i + 1, to: end, allowed: _decimalDigitBytes)
             }
 
             // exponent
-            if i < end, bytes[i] == 0x65 || bytes[i] == 0x45 { // e/E
+            if i < end, storage.ascii(at: i) == 0x65 || storage.ascii(at: i) == 0x45 { // e/E
                 i += 1
-                if i < end, bytes[i] == FC.plus || bytes[i] == FC.minus { i += 1 }
-                while i < end, isDigitOrUnderscore(bytes[i]) { i += 1 }
+                if i < end, storage.ascii(at: i) == FC.plus || storage.ascii(at: i) == FC.minus { i += 1 }
+                i = skipASCII(from: i, to: end, allowed: _decimalDigitBytes)
             }
 
             // bigint suffix
-            if i < end, bytes[i] == 0x6E { i += 1 } // n
+            if i < end, storage.ascii(at: i) == 0x6E { i += 1 }
 
             return i
         }
 
         // shebang（先頭行のみ）はコメント扱い
-        if lineRange.lowerBound == 0, lineRange.count >= 2, bytes[0] == FC.numeric, bytes[1] == FC.exclamation {
+        if lineRange.lowerBound == 0, lineRange.count >= 2, storage.ascii(at: 0) == FC.numeric, storage.ascii(at: 1) == FC.exclamation {
             addSpan(lineRange, .comment)
             return .neutral
         }
@@ -789,20 +688,18 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
         // Template の中で、次の `${` または `` ` `` を探す
         func processTemplateText(from startIndex: Int, segmentStart: Int) -> (newState: KEndState, nextIndex: Int) {
             var i = startIndex
-            //var segmentStart = segmentStart
 
-            while i < end {
-                let b = bytes[i]
+            while let hit = storage.scan(in: i..<end, targets: [FC.backtick, FC.dollar], escape: FC.backSlash) {
+                i = hit.index
 
                 // closing `
-                if b == FC.backtick, !isEscapedInLine(at: i, lineStart: lineRange.lowerBound) {
+                if hit.ascii == FC.backtick {
                     addSpan(segmentStart..<(i + 1), .string)
                     return (.neutral, i + 1)
                 }
 
                 // interpolation ${
-                if b == FC.dollar, i + 1 < end, bytes[i + 1] == FC.leftBrace,
-                   !isEscapedInLine(at: i, lineStart: lineRange.lowerBound) {
+                if hit.ascii == FC.dollar, i + 1 < end, storage.ascii(at: i + 1) == FC.leftBrace {
                     addSpan(segmentStart..<(i + 2), .string) // include ${
                     return (.inTemplateInterpolation(braceDepth: 1, subState: .normal), i + 2)
                 }
@@ -819,13 +716,13 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
             switch state {
             case .neutral:
                 while i < end {
-                    let b = bytes[i]
+                    let b = storage.ascii(at: i)
 
-                    if isSpaceOrTab(b) { i += 1; continue }
+                    if isSpaceOrTab(b) { skipSpaces(&i, end); continue }
 
                     // comment or regex
                     if b == FC.slash, i + 1 < end {
-                        let b2 = bytes[i + 1]
+                        let b2 = storage.ascii(at: i + 1)
                         if b2 == FC.slash {
                             addSpan(i..<end, .comment)
                             return .neutral
@@ -845,7 +742,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
                         if isRegexStart(at: i, lineStart: lineRange.lowerBound) {
                             let start = i
-                            let res = scanRegexInLine(from: i, lineStart: lineRange.lowerBound)
+                            let res = scanRegexInLine(from: i)
                             addSpan(start..<res.end, .string)
                             i = res.end
                             continue
@@ -856,10 +753,9 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                     }
 
                     // single/double quote
-                    if b == FC.singleQuote || b == FC.doubleQuote {
-                        let quote = b
+                    if let quote = b, quote == FC.singleQuote || quote == FC.doubleQuote {
                         let start = i
-                        let res = scanQuotedInLine(from: i, quote: quote, lineStart: lineRange.lowerBound)
+                        let res = scanQuotedBody(from: i + 1, quote: quote)
                         if res.closed {
                             addSpan(start..<res.end, .string)
                             i = res.end
@@ -888,7 +784,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                     }
 
                     // number
-                    if b.isAsciiDigit || (b == FC.period && i + 1 < end && bytes[i + 1].isAsciiDigit) {
+                    if b?.isAsciiDigit == true || (b == FC.period && i + 1 < end && storage.ascii(at: i + 1)?.isAsciiDigit == true) {
                         let start = i
                         i = scanNumber(from: i)
                         addSpan(start..<i, .number)
@@ -896,12 +792,11 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                     }
 
                     // identifier
-                    if b.isIdentStartAZ_ {
+                    if b?.isIdentStartAZ_ == true || (b == nil && isNonASCII(at: i)) {
                         let start = i
-                        i += 1
-                        while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                        i = skipIdentifier(from: i + 1, to: end)
                         let wordRange = start..<i
-                        if !keywords.isEmpty, skeleton.matches(words: keywords, in: wordRange) {
+                        if collectSpans, matchesKeyword(in: wordRange) {
                             addSpan(wordRange, .keyword)
                         }
                         continue
@@ -927,7 +822,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
             case .inSingleQuote:
                 let start = i
-                let res = scanQuotedBodyInLine(from: i, quote: FC.singleQuote, lineStart: lineRange.lowerBound)
+                let res = scanQuotedBody(from: i, quote: FC.singleQuote)
                 if res.closed {
                     addSpan(start..<res.end, .string)
                     i = res.end
@@ -941,7 +836,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
             case .inDoubleQuote:
                 let start = i
-                let res = scanQuotedBodyInLine(from: i, quote: FC.doubleQuote, lineStart: lineRange.lowerBound)
+                let res = scanQuotedBody(from: i, quote: FC.doubleQuote)
                 if res.closed {
                     addSpan(start..<res.end, .string)
                     i = res.end
@@ -968,12 +863,12 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                 while i < end {
                     switch subState {
                     case .normal:
-                        let b = bytes[i]
-                        if isSpaceOrTab(b) { i += 1; continue }
+                        let b = storage.ascii(at: i)
+                        if isSpaceOrTab(b) { skipSpaces(&i, end); continue }
 
                         // comment
                         if b == FC.slash, i + 1 < end {
-                            let b2 = bytes[i + 1]
+                            let b2 = storage.ascii(at: i + 1)
                             if b2 == FC.slash {
                                 addSpan(i..<end, .comment)
                                 i = end
@@ -996,7 +891,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
                             if isRegexStart(at: i, lineStart: lineRange.lowerBound) {
                                 let start = i
-                                let res = scanRegexInLine(from: i, lineStart: lineRange.lowerBound)
+                                let res = scanRegexInLine(from: i)
                                 addSpan(start..<res.end, .string)
                                 i = res.end
                                 continue
@@ -1007,10 +902,9 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                         }
 
                         // quote
-                        if b == FC.singleQuote || b == FC.doubleQuote {
-                            let quote = b
+                        if let quote = b, quote == FC.singleQuote || quote == FC.doubleQuote {
                             let start = i
-                            let res = scanQuotedInLine(from: i, quote: quote, lineStart: lineRange.lowerBound)
+                            let res = scanQuotedBody(from: i + 1, quote: quote)
                             if res.closed {
                                 addSpan(start..<res.end, .string)
                                 i = res.end
@@ -1028,7 +922,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                         // backtick string in interpolation (簡易：ネストテンプレートは文字列扱いに留める)
                         if b == FC.backtick {
                             let start = i
-                            let res = scanBacktickInLine(from: i, lineStart: lineRange.lowerBound)
+                            let res = scanQuotedBody(from: i + 1, quote: FC.backtick)
                             if res.closed {
                                 addSpan(start..<res.end, .string)
                                 i = res.end
@@ -1042,7 +936,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                         }
 
                         // number
-                        if b.isAsciiDigit || (b == FC.period && i + 1 < end && bytes[i + 1].isAsciiDigit) {
+                        if b?.isAsciiDigit == true || (b == FC.period && i + 1 < end && storage.ascii(at: i + 1)?.isAsciiDigit == true) {
                             let start = i
                             i = scanNumber(from: i)
                             addSpan(start..<i, .number)
@@ -1050,12 +944,11 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
                         }
 
                         // identifier
-                        if b.isIdentStartAZ_ {
+                        if b?.isIdentStartAZ_ == true || (b == nil && isNonASCII(at: i)) {
                             let start = i
-                            i += 1
-                            while i < end, bytes[i].isIdentPartAZ09_ { i += 1 }
+                            i = skipIdentifier(from: i + 1, to: end)
                             let wordRange = start..<i
-                            if !keywords.isEmpty, skeleton.matches(words: keywords, in: wordRange) {
+                            if collectSpans, matchesKeyword(in: wordRange) {
                                 addSpan(wordRange, .keyword)
                             }
                             continue
@@ -1106,7 +999,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
                     case .inSingleQuote:
                         let start = i
-                        let res = scanQuotedBodyInLine(from: i, quote: FC.singleQuote, lineStart: lineRange.lowerBound)
+                        let res = scanQuotedBody(from: i, quote: FC.singleQuote)
                         if res.closed {
                             addSpan(start..<res.end, .string)
                             i = res.end
@@ -1120,7 +1013,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
                     case .inDoubleQuote:
                         let start = i
-                        let res = scanQuotedBodyInLine(from: i, quote: FC.doubleQuote, lineStart: lineRange.lowerBound)
+                        let res = scanQuotedBody(from: i, quote: FC.doubleQuote)
                         if res.closed {
                             addSpan(start..<res.end, .string)
                             i = res.end
@@ -1134,7 +1027,7 @@ final class KSyntaxParserTypeScript: KSyntaxParser {
 
                     case .inBacktickString:
                         let start = i
-                        let res = scanBacktickBodyInLine(from: i, lineStart: lineRange.lowerBound)
+                        let res = scanQuotedBody(from: i, quote: FC.backtick)
                         if res.closed {
                             addSpan(start..<res.end, .string)
                             i = res.end
