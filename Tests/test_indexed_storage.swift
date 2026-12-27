@@ -257,6 +257,46 @@ struct KIndexedStorageTests {
         try verify(storage, source: target)
     }
 
+    // 2つのビューを模した同一ストレージの編集。履歴は共有し、通知元だけ区別する。
+    static func testSharedUndo(_ storage: KTextStorage, observer: Observer) throws {
+        reset(storage, to: "abcde", observer: observer)
+        let other = Observer()
+        storage.addObserver(other) { [weak other] note in
+            if case .textChanged(let info) = note { other?.infos.append(info) }
+        }
+        defer { storage.removeObserver(other) }
+        let first = ObjectIdentifier(observer)
+        let second = ObjectIdentifier(other)
+
+        check(!storage.canUndo() && !storage.canRedo(), "Empty history after loading")
+        let move = storage.replaceStringWithResult(in: 1..<5, with: "debc", origin: first)
+        check(move?.origin == first && storage.string == "adebc", "Move from first view")
+
+        // 現行の時間ベースのUndoグループを明示的に分ける。
+        Thread.sleep(forTimeInterval: 0.35)
+        let copy = storage.replaceStringWithResult(in: 0..<0, with: "bc", origin: second)
+        check(copy?.origin == second && storage.string == "bcadebc", "Copy from second view")
+        check(observer.infos.count == 2 && other.infos.count == 2, "Two edits, two notifications per view")
+
+        check(storage.undo(origin: second), "Undo copy")
+        try verify(storage, source: "adebc")
+        check(storage.canUndo(), "One group remains")
+        check(storage.undo(origin: second), "Undo move from second view")
+        try verify(storage, source: "abcde")
+        check(!storage.canUndo() && storage.canRedo(), "Exactly two Undo groups")
+        check(storage.redo(origin: first), "Redo move")
+        try verify(storage, source: "adebc")
+        check(storage.redo(origin: first), "Redo copy")
+        try verify(storage, source: "bcadebc")
+        check(!storage.canRedo() && storage.canUndo(), "Exactly two Redo groups")
+
+        let expected = [first, second, second, second, first, first]
+        check(observer.infos.map { $0.origin } == expected.map { Optional($0) },
+              "Undo and Redo carry the current initiating view")
+        check(other.infos.map { $0.origin } == expected.map { Optional($0) },
+              "Both observers receive the same editing origin")
+    }
+
     static func main() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "Ganpi-stage4b-" + UUID().uuidString, isDirectory: true)
@@ -374,6 +414,27 @@ struct KIndexedStorageTests {
                               replacement: "\u{200D}💻\n", bytes: 0..<3,
                               target: "👩\u{200D}💻\n", expectedSelection: 0..<1)
 
+        // 段落移動/複製では新たに挿入したLFがCRと結合しても、
+        // 選択範囲は移動/複製対象のUTF-8を覆う書記素から求める。
+        try testCompositeEdit(storage, observer: observer, source: "A\nB\r", range: 0..<4,
+                              replacement: "B\r\nA", bytes: 0..<2,
+                              target: "B\r\nA", expectedSelection: 0..<2)
+        try testCompositeEdit(storage, observer: observer, source: "A\nB\r", range: 0..<4,
+                              replacement: "B\r\nA", bytes: 3..<4,
+                              target: "B\r\nA", expectedSelection: 2..<3)
+        try testCompositeEdit(storage, observer: observer, source: "B\r", range: 2..<2,
+                              replacement: "\nB\r", bytes: 1..<3,
+                              target: "B\r\nB\r", expectedSelection: 2..<4)
+        try testCompositeEdit(storage, observer: observer, source: "a\n", range: 2..<2,
+                              replacement: "\n", bytes: 1..<1,
+                              target: "a\n\n", expectedSelection: 3..<3)
+        try testCompositeEdit(storage, observer: observer, source: "a\n\u{301}", range: 0..<3,
+                              replacement: "a\u{301}", bytes: 0..<3,
+                              target: "a\u{301}", expectedSelection: 0..<1)
+        try testEdit(storage, observer: observer, source: "\u{301}a\n字", range: 0..<4,
+                     replacement: "    \u{301}a\n    字")
+        try testSharedUndo(storage, observer: observer)
+
         // ランダムな編集位置を使って、毎回全文再分割した結果との一致とUndo/Redoを検証。
         var rng: UInt64 = 0x4B01
         func random(_ limit: Int) -> Int {
@@ -391,6 +452,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 5b-1 indexed edit action and storage tests passed. (\(checks) checks)")
+        print("All Stage 5b-2 indexed paragraph action and storage tests passed. (\(checks) checks)")
     }
 }

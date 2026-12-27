@@ -7,6 +7,7 @@ final class KTextStorage {
     private let _blobDirectory: URL
     lazy var undoManager = KUndoManager(with: self, blobDirectory: _blobDirectory)
     private(set) var lastEdit: KIndexedString.EditResult?
+    private(set) var lastOrigin: ObjectIdentifier?
     var rejectNextEdit = false
 
     init(_ source: String, directory: URL) throws {
@@ -25,7 +26,7 @@ final class KTextStorage {
     }
 
     @discardableResult
-    func replaceString(in range: Range<Int>, with replacement: String) -> Bool {
+    func replaceString(in range: Range<Int>, with replacement: String, origin: ObjectIdentifier? = nil) -> Bool {
         if rejectNextEdit {
             rejectNextEdit = false
             return false
@@ -36,6 +37,7 @@ final class KTextStorage {
             undoManager.register(oldRange: edit.oldRange, newRange: edit.newRange,
                                  oldString: edit.oldString, newString: actualNewString)
             lastEdit = edit
+            lastOrigin = origin
             return true
         } catch {
             return false
@@ -73,20 +75,23 @@ struct KIndexedUndoTests {
               "Actual range delta: " + context)
 
         storage.undoManager.flushGrouping()
-        check(storage.undoManager.undo(), "Undo failed: " + context)
+        let origin = ObjectIdentifier(storage)
+        check(storage.undoManager.undo(origin: origin), "Undo failed: " + context)
+        check(storage.lastOrigin == origin, "Undo origin: " + context)
         let undone = try storage.string()
         check(Array(undone.utf8) == Array(source.utf8) && storage.count == oldCount,
               "Undo did not restore exact document: " + context)
         check(!storage.undoManager.canUndo() && storage.undoManager.canRedo(), "Undo history: " + context)
 
-        check(storage.undoManager.redo(), "Redo failed: " + context)
+        check(storage.undoManager.redo(origin: origin), "Redo failed: " + context)
+        check(storage.lastOrigin == origin, "Redo origin: " + context)
         let redone = try storage.string()
         check(Array(redone.utf8) == Array(expected.utf8) && storage.count == fresh.count,
               "Redo did not restore exact document: " + context)
         check(storage.undoManager.canUndo() && !storage.undoManager.canRedo(), "Redo history: " + context)
 
         storage.undoManager.resetUndoHistory()
-        return 10 + (expectedOld == nil ? 0 : 1) + (expectedNew == nil ? 0 : 1)
+        return 12 + (expectedOld == nil ? 0 : 1) + (expectedNew == nil ? 0 : 1)
     }
 
     static func sequence(directory: URL) throws -> Int {

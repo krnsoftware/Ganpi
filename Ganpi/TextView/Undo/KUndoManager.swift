@@ -70,7 +70,7 @@ final class KUndoGroup: CustomStringConvertible {
 // MARK: - Undo Manager（2スタック方式＋メモリ上限＋オフロード）
 final class KUndoManager {
 
-    // 依存: KTextStorage には replaceString(in:with:) がある前提
+    // 依存: KTextStorage には replaceString(in:with:origin:) がある前提
     private weak var _storage: KTextStorage?
 
     // 履歴（最新は末尾）
@@ -172,7 +172,7 @@ final class KUndoManager {
     // MARK: - Undo / Redo
 
     @discardableResult
-    func undo() -> Bool {
+    func undo(origin: ObjectIdentifier? = nil) -> Bool {
         guard let storage = _storage else {
             NSSound.beep()
             return false
@@ -195,7 +195,7 @@ final class KUndoManager {
         for i in group.units.indices.reversed() {
             let unit = group.units[i]
             let oldStr = unit.oldPayload.resolvedString(using: _blobStore)
-            guard storage.replaceString(in: unit.newRange, with: oldStr) else {
+            guard storage.replaceString(in: unit.newRange, with: oldStr, origin: origin) else {
                 // 一部だけ成功した場合も履歴を実際の文書の状態に合わせる。
                 let applied = KUndoGroup()
                 applied.units = Array(group.units[(i + 1)...])
@@ -213,7 +213,7 @@ final class KUndoManager {
     
 
     @discardableResult
-    func redo() -> Bool {
+    func redo(origin: ObjectIdentifier? = nil) -> Bool {
         guard let storage = _storage else {
             NSSound.beep()
             return false
@@ -232,7 +232,7 @@ final class KUndoManager {
         for i in group.units.indices {
             let unit = group.units[i]
             let newStr = unit.newPayload.resolvedString(using: _blobStore)
-            guard storage.replaceString(in: unit.oldRange, with: newStr) else {
+            guard storage.replaceString(in: unit.oldRange, with: newStr, origin: origin) else {
                 let applied = KUndoGroup()
                 applied.units = Array(group.units[..<i])
                 group.units.removeSubrange(0..<i)

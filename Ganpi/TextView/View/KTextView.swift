@@ -2258,8 +2258,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     }
 
     // 複合置換のうち、入力されたUTF-8の一部分を選択する。
-    private func insertedSubrange(_ bytes: Range<Int>,
-                                  in edit: KIndexedString.EditCoordinates) -> Range<Int>? {
+    func insertedSubrange(_ bytes: Range<Int>,
+                          in edit: KIndexedString.EditCoordinates) -> Range<Int>? {
         guard bytes.lowerBound >= 0, bytes.upperBound <= edit.insertedByteRange.count else { return nil }
         let start = edit.insertedByteRange.lowerBound
         return textStorage.rangeCoveringUTF8Bytes((start + bytes.lowerBound)..<(start + bytes.upperBound))
@@ -4240,7 +4240,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard buffer.isInCycle, let selection = _yankSelection else { NSSound.beep(); return }
         _isApplyingYank = true
         defer { _isApplyingYank = false }
-        guard textStorage.undo() else { buffer.endCycle(); _yankSelection = nil; return }
+        guard textStorage.undo(origin: ObjectIdentifier(self)) else { buffer.endCycle(); _yankSelection = nil; return }
         buffer.pop()
         guard replaceText(in: selection, with: buffer.currentBuffer) != nil else {
             buffer.endCycle()
@@ -4260,7 +4260,7 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard buffer.isInCycle, let selection = _yankSelection else { NSSound.beep(); return }
         _isApplyingYank = true
         defer { _isApplyingYank = false }
-        guard textStorage.undo() else { buffer.endCycle(); _yankSelection = nil; return }
+        guard textStorage.undo(origin: ObjectIdentifier(self)) else { buffer.endCycle(); _yankSelection = nil; return }
         buffer.popReverse()
         guard replaceText(in: selection, with: buffer.currentBuffer) != nil else {
             buffer.endCycle()

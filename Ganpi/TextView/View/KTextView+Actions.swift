@@ -222,11 +222,11 @@ extension KTextView {
     // MARK: - Undo actions
     
     @IBAction func undo(_ sender: Any?) {
-        textStorage.undo()
+        textStorage.undo(origin: ObjectIdentifier(self))
     }
     
     @IBAction func redo(_ sender: Any?) {
-        textStorage.redo()
+        textStorage.redo(origin: ObjectIdentifier(self))
     }
     
     
@@ -265,8 +265,8 @@ extension KTextView {
 
         let res = repArray.joined(separator: "\n")
 
-        textStorage.replaceString(in: range, with: res)
-        selectionRange = range.lowerBound ..< (range.lowerBound + res.count)
+        guard let edit = replaceText(in: range, with: res) else { return }
+        selectionRange = edit.insertedRange
     }
     
     // MARK: - Move Line Up / Down
@@ -285,24 +285,34 @@ extension KTextView {
         if direction == .backward && range.lowerBound == 0 { return }
         if direction == .forward && range.upperBound == textStorage.count { return }
         
-        var rangeA:Range<Int>
-        var rangeB:Range<Int>
-        var newSelectionRange:Range<Int>
+        let rangeA: Range<Int>
+        let rangeB: Range<Int>
         switch direction {
         case .backward:
             guard let lineRange = textStorage.lineRange(at: range.lowerBound - 1) else { return }
             rangeA = lineRange
             rangeB = range
-            newSelectionRange = rangeA.lowerBound..<rangeA.lowerBound + range.count
         case .forward:
             guard let lineRange = textStorage.lineRange(at: range.upperBound + 1) else { return }
             rangeA = range
             rangeB = lineRange
-            newSelectionRange = rangeA.lowerBound + rangeB.count + 1..<rangeB.upperBound
         }
-        let newString = textStorage.string(in:rangeB) + "\n" + textStorage.string(in: rangeA)
-        textStorage.replaceString(in: rangeA.lowerBound..<rangeB.upperBound, with: newString)
-        selectionRange = newSelectionRange
+
+        let stringA = textStorage.string(in: rangeA)
+        let stringB = textStorage.string(in: rangeB)
+        let newString = stringB + "\n" + stringA
+        let movedBytes: Range<Int>
+        switch direction {
+        case .backward:
+            movedBytes = 0..<stringB.utf8.count
+        case .forward:
+            let start = stringB.utf8.count + 1
+            movedBytes = start..<(start + stringA.utf8.count)
+        }
+
+        guard let edit = replaceText(in: rangeA.lowerBound..<rangeB.upperBound, with: newString) else { return }
+        // 入れ替えた行群のうち、元の選択行だけを選ぶ。
+        selectionRange = insertedSubrange(movedBytes, in: edit) ?? edit.insertedRange
     }
     
     
@@ -323,9 +333,8 @@ extension KTextView {
             }
         }
         
-        textStorage.replaceString(in: deleteRange, with: "")
-        // 削除開始位置にキャレットを置く
-        selectionRange = deleteRange.lowerBound ..< deleteRange.lowerBound
+        // 削除後のキャレットは実際の編集座標から通知時に設定される。
+        replaceText(in: deleteRange, with: "")
     }
     
     @IBAction func duplicateParagraphs(_ sender: Any?) {
@@ -341,12 +350,10 @@ extension KTextView {
         let insertPosition = totalRange.upperBound
         let insertString = "\n" + block
         
-        textStorage.replaceString(in: insertPosition..<insertPosition, with: insertString)
-        
-        // 複製された行群（先頭の改行は除外）を新たに選択
-        let newStart = insertPosition + 1
-        let newEnd = newStart + block.count
-        selectionRange = newStart..<newEnd
+        guard let edit = replaceText(in: insertPosition..<insertPosition, with: insertString) else { return }
+
+        // 複製された行群（先頭のLFは除外）の実際の書記素範囲を選択する。
+        selectionRange = insertedSubrange(1..<insertString.utf8.count, in: edit) ?? edit.insertedRange
     }
     
     
@@ -433,8 +440,8 @@ extension KTextView {
         let replaceRange = lower..<upper
 
         let newBlock = lines.joined(separator: "\n")
-        textStorage.replaceString(in: replaceRange, with: newBlock)
-        selectionRange = replaceRange.lowerBound ..< (replaceRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: replaceRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
 
     
@@ -504,8 +511,8 @@ extension KTextView {
         }
         let newBlock = parts.joined(separator: "\n")
         
-        textStorage.replaceString(in: replaceRange, with: newBlock)
-        selectionRange = replaceRange.lowerBound ..< (replaceRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: replaceRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
     
     
@@ -533,8 +540,8 @@ extension KTextView {
         }
         let joined = parts.joined()
         
-        textStorage.replaceString(in: totalRange, with: joined)
-        selectionRange = totalRange.lowerBound ..< (totalRange.lowerBound + joined.count)
+        guard let edit = replaceText(in: totalRange, with: joined) else { return }
+        selectionRange = edit.insertedRange
         
     }
     
@@ -574,8 +581,8 @@ extension KTextView {
         let totalRange = parags.paragraphRange(indexRange: idxRange)
         let newBlock = resultLines.joined(separator: "\n")
         
-        textStorage.replaceString(in: totalRange, with: newBlock)
-        selectionRange = totalRange.lowerBound ..< (totalRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: totalRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
     
     
@@ -609,8 +616,8 @@ extension KTextView {
             newBlock.append("\n")
         }
         
-        textStorage.replaceString(in: total, with: newBlock)
-        selectionRange = total.lowerBound ..< (total.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: total, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
     
     @IBAction func removeEmptyLines(_ sender: Any?) {
@@ -640,8 +647,8 @@ extension KTextView {
             newBlock.append("\n")
         }
         
-        textStorage.replaceString(in: totalRange, with: newBlock)
-        selectionRange = totalRange.lowerBound ..< (totalRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: totalRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
     
     // MARK: - Comment
@@ -704,8 +711,8 @@ extension KTextView {
         // 一括置換（Undo 1 回）
         let replaceRange = parags.paragraphRange(indexRange: indexRange)
         let newBlock = result.joined(separator: "\n")
-        textStorage.replaceString(in: replaceRange, with: newBlock)
-        selectionRange = replaceRange.lowerBound ..< (replaceRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: replaceRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
     
     
@@ -756,8 +763,8 @@ extension KTextView {
         }
         
         let newBlock = outLines.joined(separator: "\n")
-        textStorage.replaceString(in: replaceRange, with: newBlock)
-        selectionRange = replaceRange.lowerBound ..< (replaceRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: replaceRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
     
     
@@ -978,9 +985,8 @@ extension KTextView {
         let replaceRange = parags.paragraphRange(indexRange: indexRange)
         let newBlock = out.joined(separator: "\n")
 
-        textStorage.replaceString(in: replaceRange, with: newBlock)
-
-        selectionRange = replaceRange.lowerBound ..< (replaceRange.lowerBound + newBlock.count)
+        guard let edit = replaceText(in: replaceRange, with: newBlock) else { return }
+        selectionRange = edit.insertedRange
     }
 
     

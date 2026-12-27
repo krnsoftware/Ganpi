@@ -86,7 +86,13 @@ protocol KTextStorageCommon: AnyObject {
     func undo() -> Bool
 
     @discardableResult
+    func undo(origin: ObjectIdentifier?) -> Bool
+
+    @discardableResult
     func redo() -> Bool
+
+    @discardableResult
+    func redo(origin: ObjectIdentifier?) -> Bool
 }
 
 // 読み取り専用プロトコル
@@ -401,7 +407,12 @@ final class KTextStorage: KTextStorageProtocol {
     
     @discardableResult
     func replaceString(in range: Range<Int>, with newString: String) -> Bool {
-        replaceStringWithResult(in: range, with: newString, origin: nil) != nil
+        replaceString(in: range, with: newString, origin: nil)
+    }
+
+    @discardableResult
+    func replaceString(in range: Range<Int>, with newString: String, origin: ObjectIdentifier?) -> Bool {
+        replaceStringWithResult(in: range, with: newString, origin: origin) != nil
     }
 
     // 最終的に全ての文字列の変更はこのメソッドを通じて行う。
@@ -537,10 +548,16 @@ final class KTextStorage: KTextStorageProtocol {
     // MARK: - Undo functions
     
     @discardableResult
-    func undo() -> Bool { _undoManager.undo() }
-    
+    func undo() -> Bool { undo(origin: nil) }
+
     @discardableResult
-    func redo() -> Bool { _undoManager.redo() }
+    func undo(origin: ObjectIdentifier?) -> Bool { _undoManager.undo(origin: origin) }
+
+    @discardableResult
+    func redo() -> Bool { redo(origin: nil) }
+
+    @discardableResult
+    func redo(origin: ObjectIdentifier?) -> Bool { _undoManager.redo(origin: origin) }
     
     func canUndo() -> Bool { return _undoManager.canUndo() }
     func canRedo() -> Bool { return _undoManager.canRedo() }
