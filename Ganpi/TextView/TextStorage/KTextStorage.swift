@@ -111,6 +111,7 @@ protocol KTextStorageReadable: KTextStorageCommon {
     func string(in range:Range<Int>) -> String
     func stringIfValid(in range: Range<Int>) -> String?
     func completionSnapshot() -> KCompletionSnapshot
+    func utf16Range(for range: Range<Int>) -> Range<Int>?
     func utf16Coordinates() -> KIndexedString.UTF16Coordinates?
     func utf16Boundaries(in range: Range<Int>) -> [Int]?
     func rangeCoveringUTF8Bytes(_ byteRange: Range<Int>) -> Range<Int>?
@@ -170,6 +171,169 @@ protocol KTextStorageWritable: KTextStorageCommon {
 
 // 両対応型（明示的に定義）
 typealias KTextStorageProtocol = KTextStorageReadable & KTextStorageWritable
+
+// MARK: - IME coordinates
+
+// IMEから見える仮想文書のUTF-16座標。同じ書記素の内部を指定する場合も、
+// 置換時には周囲のUTF-8を保存して指定部分だけを書き換える。
+struct KInputTextContext {
+    struct Replacement {
+        let range: Range<Int> // 実ストレージの書記素範囲
+        let text: NSAttributedString
+        let insertedUTF16Range: Range<Int> // text内の挿入部分
+
+        var caretByteOffset: Int {
+            (text.string as NSString).substring(to: insertedUTF16Range.upperBound).utf8.count
+        }
+    }
+
+    private let _storage: KTextStorageReadable
+    private let _coordinates: KIndexedString.UTF16Coordinates
+    private let _markedText: NSAttributedString
+    private let _replacementRange: Range<Int>?
+    private let _replacedUTF16: Range<Int>?
+    let markedRange: Range<Int>?
+    let length: Int
+
+    private var delta: Int {
+        guard let markedRange, let replaced = _replacedUTF16 else { return 0 }
+        return markedRange.count - replaced.count
+    }
+
+    init?(storage: KTextStorageReadable, replacementRange: Range<Int>? = nil,
+          markedText: NSAttributedString = NSAttributedString()) {
+        guard let coordinates = storage.utf16Coordinates() else { return nil }
+        _storage = storage
+        _coordinates = coordinates
+        _markedText = markedText
+        _replacementRange = replacementRange
+        if let replacementRange {
+            guard let replaced = coordinates.utf16Range(for: replacementRange) else { return nil }
+            _replacedUTF16 = replaced
+            markedRange = replaced.lowerBound..<(replaced.lowerBound + markedText.length)
+            length = coordinates.utf16Count - replaced.count + markedText.length
+        } else {
+            guard markedText.length == 0 else { return nil }
+            _replacedUTF16 = nil
+            markedRange = nil
+            length = coordinates.utf16Count
+        }
+    }
+
+    // NSNotFoundやオーバーフローする範囲を通常の書記素座標として扱わない。
+    static func checkedRange(_ range: NSRange) -> Range<Int>? {
+        guard range.location != NSNotFound, range.location >= 0, range.length >= 0,
+              range.length <= Int.max - range.location else { return nil }
+        return range.location..<(range.location + range.length)
+    }
+
+    // 元のレイアウトで取得した書記素座標を、未確定部分を含むUTF-16座標へ変換する。
+    func virtualOffset(atDocumentIndex index: Int) -> Int? {
+        guard index >= 0, index <= _coordinates.count,
+              let offset = _coordinates.utf16Range(for: index..<index)?.lowerBound else { return nil }
+        guard let rep = _replacementRange, let mark = markedRange else { return offset }
+        if index <= rep.lowerBound { return offset }
+        if index >= rep.upperBound { return offset + delta }
+        return mark.lowerBound
+    }
+
+    // 仮想文書の座標を元のレイアウトの書記素位置へ変換。
+    // 未確定文字列の途中は、その表示の基準点を返す。
+    func documentIndex(atVirtualOffset offset: Int) -> Int? {
+        guard offset >= 0, offset <= length else { return nil }
+        if let mark = markedRange, let rep = _replacementRange {
+            if offset >= mark.lowerBound && offset < mark.upperBound { return rep.lowerBound }
+            let real = offset >= mark.upperBound ? offset - delta : offset
+            return _coordinates.boundary(atUTF16: real)?.after
+        }
+        return _coordinates.boundary(atUTF16: offset)?.after
+    }
+
+    // 空の範囲でも書記素の内部にあるなら、前後のスカラーを保存するため
+    // 当該書記素を取得する。
+    private func documentCover(_ range: Range<Int>) -> Range<Int>? {
+        if range.isEmpty, let boundary = _coordinates.boundary(atUTF16: range.lowerBound) {
+            return boundary.before..<boundary.after
+        }
+        return _coordinates.coveringRange(forUTF16: range)
+    }
+
+    // 指定範囲と必要な未確定部分のみを組み立てる。全文の仮想コピーは作らない。
+    private func localText(covering range: Range<Int>, includingMark: Bool)
+        -> (range: Range<Int>, text: NSAttributedString, start: Int)? {
+        if let mark = markedRange, let rep = _replacementRange {
+            if includingMark {
+                let lower = min(range.lowerBound, mark.lowerBound)
+                let upper = max(range.upperBound, mark.upperBound) - delta
+                guard let real = documentCover(lower..<upper),
+                      let start = _coordinates.utf16Range(for: real)?.lowerBound else { return nil }
+                let text = NSMutableAttributedString(string: _storage.string(in: real.lowerBound..<rep.lowerBound))
+                text.append(_markedText)
+                text.append(NSAttributedString(string: _storage.string(in: rep.upperBound..<real.upperBound)))
+                return (real, text, start)
+            }
+            // 未確定部分と交わらない範囲だけがここに来る。
+            let shift = range.lowerBound >= mark.upperBound ? delta : 0
+            let realUTF16 = (range.lowerBound - shift)..<(range.upperBound - shift)
+            guard let real = documentCover(realUTF16),
+                  let start = _coordinates.utf16Range(for: real)?.lowerBound else { return nil }
+            return (real, NSAttributedString(string: _storage.string(in: real)), start + shift)
+        }
+        guard let real = documentCover(range),
+              let start = _coordinates.utf16Range(for: real)?.lowerBound else { return nil }
+        return (real, NSAttributedString(string: _storage.string(in: real)), start)
+    }
+
+    // UTF-16サロゲートの途中を切断する操作だけは拒否する。
+    private func isScalarBoundary(_ offset: Int, in text: NSString) -> Bool {
+        guard offset >= 0, offset <= text.length else { return false }
+        if offset == 0 || offset == text.length { return true }
+        let previous = text.character(at: offset - 1)
+        let next = text.character(at: offset)
+        return !(previous >= 0xD800 && previous <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF)
+    }
+
+    // 明示された仮想UTF-16範囲の置換を、一回の実ストレージ編集へまとめる。
+    // 書記素の内部に一致したときも、置換対象外のスカラーは残す。
+    func replacement(for range: Range<Int>, with newText: NSAttributedString) -> Replacement? {
+        guard range.lowerBound >= 0, range.upperBound <= length,
+              let local = localText(covering: range, includingMark: markedRange != nil) else { return nil }
+        let relative = (range.lowerBound - local.start)..<(range.upperBound - local.start)
+        let source = local.text.string as NSString
+        guard isScalarBoundary(relative.lowerBound, in: source),
+              isScalarBoundary(relative.upperBound, in: source) else { return nil }
+        let result = NSMutableAttributedString(attributedString: local.text)
+        result.replaceCharacters(in: NSRange(relative), with: newText)
+        let inserted = relative.lowerBound..<(relative.lowerBound + newText.length)
+        return Replacement(range: local.range, text: result, insertedUTF16Range: inserted)
+    }
+
+    func attributedSubstring(for range: Range<Int>) -> (text: NSAttributedString, actualRange: Range<Int>)? {
+        guard range.lowerBound >= 0, range.lowerBound <= length else { return nil }
+        let requested = range.lowerBound..<min(range.upperBound, length)
+        let includeMark: Bool
+        if let mark = markedRange {
+            includeMark = requested.isEmpty
+                ? requested.lowerBound >= mark.lowerBound && requested.lowerBound <= mark.upperBound
+                : requested.overlaps(mark)
+        } else {
+            includeMark = false
+        }
+        guard let local = localText(covering: requested, includingMark: includeMark) else { return nil }
+        if !includeMark {
+            // 実ストレージで書記素境界まで拡張済み。
+            let end = local.start + local.text.length
+            if requested.isEmpty { return (NSAttributedString(), end..<end) }
+            return (local.text, local.start..<end)
+        }
+        guard let indexed = try? KIndexedString(local.text.string),
+              let map = try? indexed.utf16Coordinates(source: local.text.string),
+              let cover = map.coveringRange(forUTF16: (requested.lowerBound - local.start)..<(requested.upperBound - local.start)),
+              let actual = map.utf16Range(for: cover) else { return nil }
+        return (local.text.attributedSubstring(from: NSRange(actual)),
+                (local.start + actual.lowerBound)..<(local.start + actual.upperBound))
+    }
+}
 
 // MARK: - KTextStorage
 
@@ -327,6 +491,15 @@ final class KTextStorage: KTextStorageProtocol {
             log("Could not clone completion snapshot: \(error)", from: self)
             return .empty
         }
+    }
+
+    // 通常の入力でキャレット位置を返す際には全文の対応表を作らない。
+    func utf16Range(for range: Range<Int>) -> Range<Int>? {
+        if let cached = _utf16Coordinates { return cached.utf16Range(for: range) }
+        guard range.lowerBound >= 0, range.upperBound <= count,
+              let start = try? _indexed.utf16Length(in: 0..<range.lowerBound),
+              let length = try? _indexed.utf16Length(in: range) else { return nil }
+        return start..<(start + length)
     }
 
     // 検索など全文の座標変換が必要なときだけ生成し、文書変更まで再利用する。

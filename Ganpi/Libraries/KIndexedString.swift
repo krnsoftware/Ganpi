@@ -267,6 +267,12 @@ final class KIndexedString {
         return character
     }
 
+    // 単独の座標変換では全文の対応表を作らない。
+    func utf16Length(in range: Range<Int>) throws -> Int {
+        if try byteCount(in: range) == range.count { return range.count }
+        return try string(in: range).utf16.count
+    }
+
     // 範囲先頭を0とした各書記素境界のUTF-16位置（末尾の番兵を含む）。
     // SwiftのCharacter列挙ではなくC側の確定済みバイト境界を使う。
     func utf16Boundaries(in range: Range<Int>, source: String? = nil) throws -> [Int] {

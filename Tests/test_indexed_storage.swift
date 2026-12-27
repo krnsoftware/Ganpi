@@ -95,6 +95,11 @@ struct KIndexedStorageTests {
             }
         }
         check(storage.utf16Boundaries(in: 0..<n) == boundaries, "UTF-16 boundaries")
+        // 全文の座標表を作る前の、通常入力で使う座標変換も確認。
+        for i in 0...n {
+            check(storage.utf16Range(for: i..<n) == boundaries[i]..<boundaries.last!,
+                  "Direct UTF-16 range")
+        }
         guard let coordinates = storage.utf16Coordinates() else {
             preconditionFailure("Missing UTF-16 coordinate map")
         }
@@ -400,6 +405,89 @@ struct KIndexedStorageTests {
         try verify(storage, source: "👩‍💻12AZ")
     }
 
+    static func testInputText(_ storage: KTextStorage, observer: Observer) throws {
+        reset(storage, to: "A😀e\u{301}Z", observer: observer)
+        check(storage.utf16Range(for: 1..<3) == 1..<5, "IME selection after non-BMP")
+        check(KInputTextContext.checkedRange(NSRange(location: NSNotFound, length: 0)) == nil,
+              "NSNotFound is not a document range")
+        check(KInputTextContext.checkedRange(NSRange(location: Int.max - 1, length: 2)) == nil,
+              "Reject overflowing NSRange")
+
+        guard let plain = KInputTextContext(storage: storage) else {
+            preconditionFailure("Plain input coordinates")
+        }
+        check(plain.length == 6 && plain.markedRange == nil, "Plain UTF-16 length")
+        check(plain.virtualOffset(atDocumentIndex: 2) == 3, "Coordinate from original layout")
+        check(plain.documentIndex(atVirtualOffset: 2) == 2, "Point inside surrogate rounds to valid boundary")
+        let expanded = plain.attributedSubstring(for: 2..<4)
+        check(expanded?.actualRange == 1..<5 &&
+              expanded.map { sameBytes($0.text.string, "😀e\u{301}") } == true,
+              "Substring expands to complete graphemes")
+        let clipped = plain.attributedSubstring(for: 5..<100)
+        check(clipped?.actualRange == 5..<6 && clipped?.text.string == "Z", "Substring clipped at EOF")
+        check(plain.attributedSubstring(for: 7..<8) == nil, "Reject out-of-bounds substring")
+        check(plain.replacement(for: 2..<3, with: NSAttributedString(string: "X")) == nil,
+              "Reject splitting surrogate pair")
+
+        guard let combining = plain.replacement(for: 4..<5, with: NSAttributedString(string: "")),
+              let insertion = plain.replacement(for: 4..<4, with: NSAttributedString(string: "X")) else {
+            preconditionFailure("Scalar replacement in grapheme")
+        }
+        check(combining.range == 2..<3 && combining.text.string == "e" && combining.caretByteOffset == 1,
+              "Retain base scalar when deleting combining mark")
+        check(insertion.range == 2..<3 && sameBytes(insertion.text.string, "eX\u{301}") &&
+              insertion.caretByteOffset == 2, "Retain suffix when inserting inside grapheme")
+
+        let key = NSAttributedString.Key("ime-test")
+        let mark = NSAttributedString(string: "日本😀", attributes: [key: "marked"])
+        guard let virtual = KInputTextContext(storage: storage, replacementRange: 2..<3, markedText: mark) else {
+            preconditionFailure("Marked input coordinates")
+        }
+        check(virtual.length == 8 && virtual.markedRange == 3..<7, "Marked range is absolute UTF-16")
+        check(virtual.virtualOffset(atDocumentIndex: 3) == 7, "Suffix shifted by UTF-16 delta")
+        check(virtual.documentIndex(atVirtualOffset: 5) == 2, "Marked caret anchored to document")
+        check(virtual.documentIndex(atVirtualOffset: 7) == 3, "Suffix mapped back to document")
+        let surrounding = virtual.attributedSubstring(for: 1..<8)
+        check(surrounding?.actualRange == 1..<8 && surrounding?.text.string == "😀日本😀Z",
+              "Substring includes marked text and real suffix")
+        check(surrounding?.text.attribute(key, at: 2, effectiveRange: nil) as? String == "marked",
+              "Preserve marked attributes")
+        let markedPart = virtual.attributedSubstring(for: 4..<6)
+        check(markedPart?.actualRange == 4..<7 && markedPart?.text.string == "本😀",
+              "Substring rounds inside marked emoji")
+
+        guard let partial = virtual.replacement(for: 4..<5, with: NSAttributedString(string: "語")),
+              let spanning = virtual.replacement(for: 1..<4, with: NSAttributedString(string: "X")),
+              let suffix = virtual.replacement(for: 7..<8, with: NSAttributedString(string: "Q")),
+              let whole = virtual.replacement(for: 3..<7, with: NSAttributedString(string: "漢")) else {
+            preconditionFailure("Explicit virtual replacement")
+        }
+        check(partial.range == 2..<3 && partial.text.string == "日語😀" &&
+              partial.insertedUTF16Range == 1..<2 && partial.caretByteOffset == 6,
+              "Partial marked replacement preserves surrounding marked text")
+        check(spanning.range == 1..<3 && spanning.text.string == "X本😀", "Replacement spanning real and marked text")
+        check(suffix.range == 2..<4 && suffix.text.string == "日本😀Q", "Disjoint commit preserves marked text")
+        check(whole.range == 2..<3 && whole.text.string == "漢", "Whole marked commit")
+        check(virtual.replacement(for: 6..<7, with: NSAttributedString(string: "")) == nil,
+              "Reject splitting surrogate in marked text")
+        check(storage.replaceString(in: partial.range, with: partial.text.string), "Apply marked replacement")
+        try verify(storage, source: "A😀日語😀Z")
+        check(storage.undo(), "Undo marked replacement")
+        try verify(storage, source: "A😀e\u{301}Z")
+
+        // 挿入点型の変換は、実範囲が空のまま仮想文書の長さだけ変化する。
+        guard let pending = KInputTextContext(storage: storage, replacementRange: 2..<2,
+                                               markedText: NSAttributedString(string: "字😀")),
+              let commit = pending.replacement(for: 3..<6, with: NSAttributedString(string: "仮")) else {
+            preconditionFailure("Insertion composition")
+        }
+        check(pending.markedRange == 3..<6 && pending.virtualOffset(atDocumentIndex: 3) == 8,
+              "Virtual insertion offsets")
+        check(commit.range == 2..<2 && commit.text.string == "仮", "Commit into real empty range")
+        check(storage.replaceString(in: commit.range, with: commit.text.string), "Apply insertion composition")
+        try verify(storage, source: "A😀仮e\u{301}Z")
+    }
+
     static func main() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "Ganpi-stage4b-" + UUID().uuidString, isDirectory: true)
@@ -538,6 +626,7 @@ struct KIndexedStorageTests {
                      replacement: "    \u{301}a\n    字")
         try testSharedUndo(storage, observer: observer)
         try testSearch(storage, observer: observer)
+        try testInputText(storage, observer: observer)
 
         // ランダムな編集位置を使って、毎回全文再分割した結果との一致とUndo/Redoを検証。
         var rng: UInt64 = 0x4B01
@@ -556,6 +645,6 @@ struct KIndexedStorageTests {
             try testEdit(storage, observer: observer, source: source,
                          range: lower..<upper, replacement: replacement)
         }
-        print("All Stage 5c-1 indexed search and storage tests passed. (\(checks) checks)")
+        print("All Stage 5c-2 indexed IME and storage tests passed. (\(checks) checks)")
     }
 }

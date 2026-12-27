@@ -115,20 +115,20 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     // Text Input Clientの実装。
     // IME変換中のテキスト（確定前）
     private var _markedText: NSAttributedString = NSAttributedString()
-    
-    // 変換中の範囲（nilなら非存在）
-    private var _markedTextRange: Range<Int>? = nil
-    
+
     // required.
     var markedText: NSAttributedString {
         get { _markedText }
     }
     
+    // IMEへ公開する仮想文書上のUTF-16範囲。書記素の範囲とは別物。
     var markedTextRange: Range<Int>? {
-        get { _markedTextRange }
+        guard let rep = _replacementRange, _markedText.length > 0,
+              let start = textStorage.utf16Range(for: rep)?.lowerBound else { return nil }
+        return start..<(start + _markedText.length)
     }
     
-    // not required.
+    // 実ストレージ上の置換予定範囲（書記素座標）。
     private var _replacementRange: Range<Int>? = nil
     private var _selectedRangeInMarkedText = NSRange(location: 0, length: 0)
     var replacementRange: Range<Int>? { get { _replacementRange } }
@@ -683,17 +683,10 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         
         // テキストを描画
         // IMの変換中文字列あれば、それをKLinesにFakeLineとして追加する。
-        //if hasMarkedText(), let repRange = _replacementRange{
-        if hasMarkedText(), _replacementRange != nil {
-            
-            if validateCompositionState() {
-                // validate内で破綻検出時は状態をclearしてfalseを返す
-                if let repRange2 = _replacementRange {
-                    lines.addIMFakeLine(replacementRange: repRange2,
-                                        attrString: _markedText,
-                                        selectedRangeInMarkedText: _selectedRangeInMarkedText)
-                }
-            }
+        if hasMarkedText(), validateCompositionState(), let rep = _replacementRange {
+            lines.addIMFakeLine(replacementRange: rep,
+                                attrString: _markedText,
+                                selectedRangeInMarkedText: _selectedRangeInMarkedText)
         
         // 単語補完中であれば、それをKLinesにFakeLineとして追加する。
         } else if completion.isInCompletionMode, let attrString = completion.currentWordTail {
@@ -890,9 +883,8 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         
         // 日本語入力中の場合はクリックに対応して変換を確定する。
         if hasMarkedText() {
-            guard replaceText(in: selectionRange, with: markedText.string) != nil else { return }
-            inputContext?.discardMarkedText()
-            unmarkText()
+            insertText(markedText.string, replacementRange: NSRange(location: NSNotFound, length: 0))
+            if !hasMarkedText() { inputContext?.discardMarkedText() }
             return
         }
         
@@ -1881,150 +1873,145 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     // MARK: - NSTextInputClient Implementation
 
     func hasMarkedText() -> Bool {
-        return _markedTextRange != nil
+        _replacementRange != nil && _markedText.length > 0
     }
 
     func markedRange() -> NSRange {
-        guard let range = _markedTextRange else {
-            return NSRange(location: NSNotFound, length: 0)
-        }
+        guard let range = markedTextRange else { return NSRange(location: NSNotFound, length: 0) }
         return NSRange(range)
     }
 
     func selectedRange() -> NSRange {
-        if hasMarkedText(), let marked = _markedTextRange {
-            // markedText内（相対）の選択を文書座標へ変換
-            let markedLen = marked.upperBound - marked.lowerBound
-            let locInMarked = max(0, min(_selectedRangeInMarkedText.location, markedLen))
-            let lenInMarked = max(0, min(_selectedRangeInMarkedText.length, markedLen - locInMarked))
-            return NSRange(location: marked.lowerBound + locInMarked, length: lenInMarked)
+        if let marked = markedTextRange {
+            let selected = clampedMarkedSelection(_selectedRangeInMarkedText, length: _markedText.length)
+            return NSRange(location: marked.lowerBound + selected.location, length: selected.length)
         }
-        return NSRange(selectionRange)
+        guard let selected = textStorage.utf16Range(for: selectionRange) else {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        return NSRange(selected)
     }
-    
+
+    private func clampedMarkedSelection(_ selection: NSRange, length: Int) -> NSRange {
+        let location = selection.location == NSNotFound ? length : max(0, min(selection.location, length))
+        return NSRange(location: location, length: max(0, min(selection.length, length - location)))
+    }
+
+    private func inputTextContext() -> KInputTextContext? {
+        if hasMarkedText() {
+            return KInputTextContext(storage: textStorage, replacementRange: _replacementRange,
+                                     markedText: _markedText)
+        }
+        return KInputTextContext(storage: textStorage)
+    }
+
     func insertText(_ string: Any, replacementRange: NSRange) {
         endYankCycle()
 
         let rawString: String
-        if let str = string as? String {
-            rawString = str
-        } else if let attrStr = string as? NSAttributedString {
-            rawString = attrStr.string
-        } else {
+        if let str = string as? String { rawString = str }
+        else if let attrStr = string as? NSAttributedString { rawString = attrStr.string }
+        else { return }
+
+        _ = validateCompositionState()
+        let normalized = rawString.normalizedString
+
+        // 通常入力・変換確定では実ストレージの範囲をそのまま使用。
+        // 明示されたUTF-16範囲に限り、仮想文書の座標変換を行う。
+        if replacementRange.location == NSNotFound {
+            let range = _replacementRange ?? selectionRange
+            guard replaceText(in: range, with: normalized) != nil else { return }
+            clearCompositionState()
             return
         }
 
-        // IME確定時に内部状態が壊れている場合は、ここで一旦破棄して復帰する
+        guard let incoming = KInputTextContext.checkedRange(replacementRange),
+              let context = inputTextContext() else { return }
+        // 変換開始時の実置換範囲を再通知するIMEとの互換性。
+        let requested: Range<Int>
+        if let mark = context.markedRange, let rep = _replacementRange,
+           textStorage.utf16Range(for: rep) == incoming {
+            requested = mark
+        } else {
+            requested = incoming
+        }
+
+        guard let plan = context.replacement(for: requested, with: NSAttributedString(string: normalized)),
+              let edit = replaceText(in: plan.range, with: plan.text.string) else { return }
+        clearCompositionState()
+        let offset = plan.caretByteOffset
+        if let caret = insertedSubrange(offset..<offset, in: edit)?.lowerBound,
+           caret != caretIndex {
+            caretIndex = caret
+        }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let attrString: NSAttributedString
+        if let str = string as? String { attrString = NSAttributedString(string: str) }
+        else if let attr = string as? NSAttributedString { attrString = attr }
+        else { return }
+
+        // OS標準IME/AquaSKKは空文字列で変換終了を通知する場合がある。
+        guard attrString.length > 0 else { unmarkText(); return }
         _ = validateCompositionState()
 
-        // IMEのreplacementRangeがNSNotFoundのことが多いので、
-        // composing中はGanpi側で維持している_replacementRangeを優先して確定置換する
-        let incoming = Range(replacementRange)
+        var range: Range<Int>
+        var marked = attrString
+        var insertedStart = 0
+        let wasComposing = hasMarkedText()
 
-        let range: Range<Int>
-        if let r = incoming {
-            range = r
-        } else if hasMarkedText(), let rep = _replacementRange {
-            range = rep
+        if replacementRange.location == NSNotFound {
+            range = _replacementRange ?? selectionRange
         } else {
-            range = selectionRange
+            guard var requested = KInputTextContext.checkedRange(replacementRange),
+                  let context = inputTextContext() else { return }
+            if let mark = context.markedRange, let rep = _replacementRange {
+                if textStorage.utf16Range(for: rep) == requested {
+                    // 従来の実置換範囲を明示する場合は未確定部分全体を更新。
+                    requested = mark
+                } else if requested.upperBound < mark.lowerBound || requested.lowerBound > mark.upperBound {
+                    // 絶対座標と解釈できない場合のみ、markedText内相対座標を許容。
+                    guard requested.upperBound <= mark.count else { return }
+                    requested = (mark.lowerBound + requested.lowerBound)..<(mark.lowerBound + requested.upperBound)
+                }
+            }
+            guard let plan = context.replacement(for: requested, with: attrString) else { return }
+            range = plan.range
+            marked = plan.text
+            insertedStart = plan.insertedUTF16Range.lowerBound
         }
 
-        let s = rawString.normalizedString
-        //log("string:\(Array(s))", from: self)
-        guard replaceText(in: range, with: s) != nil else { return }
-
-        _markedTextRange = nil
-        _markedText = NSAttributedString()
-        _replacementRange = nil
-        _selectedRangeInMarkedText = NSRange(location: 0, length: 0)
-    }
-    
-    //log("_replacementRange:\(_replacementRange), _markedTextRange:\(_markedTextRange), selectionRange:\(selectionRange), _selectedRangeInMarkedText:\(_selectedRangeInMarkedText)",from:self)
-    
-    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-
-        let attrString: NSAttributedString
-
-        // 送られてきたstringはNSStringとNSAttributedStringの両方の可能性がある。
-        // いずれにしてもNSAttributedStringとして整形しておく。
-        if let str = string as? String {
-            attrString = NSAttributedString(string: str)
-        } else if let aStr = string as? NSAttributedString {
-            attrString = aStr
-        } else {
+        // 初回に選択されていたテキストを削除する従来の仕様を維持する。
+        // 明示的な置換範囲は削除前に変換しておく。
+        if !wasComposing && !selectionRange.isEmpty && range == selectionRange {
+            guard let edit = replaceText(in: range, with: "") else { return }
+            let caret = edit.caretAfterEdit
+            range = caret..<caret
+        }
+        // FakeLineは一つの物理行を置き換えるため、明示された複数行への
+        // 再変換は無理に行わない（初回の選択削除は上で実行済み）。
+        guard textStorage.lineIndex(at: range.lowerBound) == textStorage.lineIndex(at: range.upperBound) else {
             return
         }
 
-        // selectedRangeは「挿入される文字列のどこが選択されているか」、replacementRangeは「どこに挿入するか」を示す。
+        let fixed = NSMutableAttributedString(attributedString: marked)
+        fixed.addAttribute(.font, value: textStorage.baseFont,
+                           range: NSRange(location: 0, length: fixed.length))
+        let relative = clampedMarkedSelection(selectedRange, length: attrString.length)
+        _selectedRangeInMarkedText = NSRange(location: insertedStart + relative.location, length: relative.length)
 
-        // 選択範囲がある場合は、その部分を削除しておく。
-        if selectionRange.count > 0 {
-            guard replaceText(in: selectionRange, with: "") != nil else { return }
+        if selectionRange != range.lowerBound..<range.lowerBound {
+            caretIndex = range.lowerBound
         }
-
-        // もし文字列が空の場合は変換が終了したとみなしてunmarkText()を呼び出す。
-        // OS標準のIMとAquaSKKを試したがいずれも変換終了時にunmarkedText()を呼び出さないことを確認。2025-07-10
-        if attrString.string.count == 0 {
-            unmarkText()
-            return
-        }
-
-        // Ganpi側の表示フォントに正規化（IME由来の underline 等は保持）
-        let baseFont = textStorage.baseFont
-
-        let fixedAttrString: NSAttributedString
-        if attrString.length > 0,
-           let f = attrString.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
-           f == baseFont {
-            fixedAttrString = attrString
-        } else {
-            let mu = NSMutableAttributedString(attributedString: attrString)
-            mu.addAttribute(.font, value: baseFont, range: NSRange(location: 0, length: mu.length))
-            fixedAttrString = mu
-        }
-
-        // IMEはreplacementRangeをNSNotFoundで送ってくることが多い。
-        // その場合に毎回selectionRangeへ退避すると、左へ拡張したreplacementRangeが次のsetMarkedTextで戻ってしまい、
-        // FakeLine合成（prefix + marked + suffix）で重複が発生しやすい。
-        //
-        // 方針:
-        // 1) replacementRangeが来たらそれを採用
-        // 2) NSNotFoundなら、前回の_replacementRangeがあればそれを維持
-        // 3) 前回が無ければ（= composing開始）selectionRangeを採用
-        let incoming = Range(replacementRange)
-        let range: Range<Int>
-        if let r = incoming {
-            range = r
-        } else if let prev = _replacementRange {
-            range = prev
-        } else {
-            range = selectionRange
-        }
-
-        // markedText内の選択（相対）を保持（既にプロパティ追加済み前提）
-        _selectedRangeInMarkedText = selectedRange
-
-        let plain = fixedAttrString.string
-
-        _markedTextRange = range.lowerBound..<(range.lowerBound + plain.count)
-        _markedText = fixedAttrString
         _replacementRange = range
-
+        _markedText = fixed
         _caretView.isHidden = true
-
         needsDisplay = true
     }
 
-    
     func unmarkText() {
-        _markedTextRange = nil
-        _markedText = NSAttributedString()
-        _selectedRangeInMarkedText = NSRange(location: 0, length: 0)
-        
-        _caretView.isHidden = false
-        
-        needsDisplay = true
+        clearCompositionState()
     }
 
     func validAttributesForMarkedText() -> [NSAttributedString.Key] {
@@ -2035,54 +2022,49 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        guard let swiftRange = Range(range),
-              let string = textStorage.stringIfValid(in: swiftRange) else {
-            return nil
-        }
-
-        actualRange?.pointee = range
-        return NSAttributedString(string: string)
+        guard let requested = KInputTextContext.checkedRange(range),
+              let result = inputTextContext()?.attributedSubstring(for: requested) else { return nil }
+        actualRange?.pointee = NSRange(result.actualRange)
+        return result.text
     }
 
     func characterIndex(for point: NSPoint) -> Int {
-        // NSTextInputClient: point は screen 座標
         guard let window else { return NSNotFound }
-
-        // screen -> window -> view
         let windowPoint = window.convertPoint(fromScreen: point)
         let viewPoint = convert(windowPoint, from: nil)
-
         guard let layoutRects = layoutManager.makeLayoutRects() else { return NSNotFound }
 
         switch layoutRects.regionType(for: viewPoint) {
         case let .text(index, _):
-            // 念のためクランプ
-            if index < 0 { return 0 }
-            let n = textStorage.count
-            if index > n { return n }
-            return index
-
+            let clamped = max(0, min(index, textStorage.count))
+            if hasMarkedText() {
+                return inputTextContext()?.virtualOffset(atDocumentIndex: clamped) ?? NSNotFound
+            }
+            return textStorage.utf16Range(for: clamped..<clamped)?.lowerBound ?? NSNotFound
         case .lineNumber, .outside:
             return NSNotFound
         }
     }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
-        
-        if let replacementRange = _replacementRange {
-            //log("replacementRange: \(replacementRange), range: \(range)")
-            guard var point = _layoutManager.lines.pointForFirstRect(for: replacementRange.lowerBound) else { log("pointForFirstRect(for:) failed.",from:self); return .zero }
-
-            
-            if let window = self.window {
-                point = convert(point, to: nil)
-                point = window.convertPoint(toScreen: point)
-            }
-            
-            return NSRect(x: point.x, y: point.y, width: 1, height: _layoutManager.lineHeight)
+        let index: Int
+        let offset: Int
+        if let rep = _replacementRange, let mark = markedTextRange {
+            // 候補ウィンドウは従来どおり未確定文字列の開始点に出す。
+            index = rep.lowerBound
+            offset = mark.lowerBound
+        } else {
+            guard let requested = KInputTextContext.checkedRange(range),
+                  let context = inputTextContext(),
+                  let mapped = context.documentIndex(atVirtualOffset: requested.lowerBound),
+                  let utf16 = textStorage.utf16Range(for: mapped..<mapped)?.lowerBound else { return .zero }
+            index = mapped
+            offset = utf16
         }
-        
-        return .zero
+        guard let window, let point = _layoutManager.lines.pointForFirstRect(for: index) else { return .zero }
+        let screenPoint = window.convertPoint(toScreen: convert(point, to: nil))
+        actualRange?.pointee = NSRange(location: offset, length: 0)
+        return NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: _layoutManager.lineHeight)
     }
 
     func baselineDelta(for characterIndex: Int) -> CGFloat {
@@ -2095,80 +2077,23 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
     
 
     private func validateCompositionState() -> Bool {
-        let hasAny = (_replacementRange != nil) || (_markedTextRange != nil) || (_markedText.length > 0)
-        if !hasAny { return true }
-
-        let n = textStorage.count
-
-        // 空のmarkedTextなのに状態だけ残っているのは破綻
-        if _markedText.length == 0 {
+        if _replacementRange == nil && _markedText.length == 0 { return true }
+        guard let rep = _replacementRange, _markedText.length > 0,
+              rep.lowerBound >= 0, rep.upperBound <= textStorage.count,
+              let selected = KInputTextContext.checkedRange(_selectedRangeInMarkedText),
+              selected.upperBound <= _markedText.length else {
             clearCompositionState()
             return false
         }
-
-        // replacementRange は textStorage 内に収まっていなければならない（FakeLineの切り出しに使う）
-        if let rep = _replacementRange {
-            if rep.lowerBound < 0 || rep.upperBound < rep.lowerBound || rep.upperBound > n {
-                clearCompositionState()
-                return false
-            }
-        }
-
-        // markedTextRange は「挿入基準点（lower）」の整合だけを保証する。
-        // upper は仮想挿入のため textStorage.count を超えてよい。
-        if let marked = _markedTextRange {
-            if marked.lowerBound < 0 || marked.lowerBound > n || marked.upperBound < marked.lowerBound {
-                clearCompositionState()
-                return false
-            }
-
-            let expectedEnd = marked.lowerBound + _markedText.length
-            if marked.upperBound != expectedEnd {
-                clearCompositionState()
-                return false
-            }
-
-            // replacement と marked の開始点は一致しているべき（Ganpiの設計）
-            if let rep = _replacementRange, rep.lowerBound != marked.lowerBound {
-                clearCompositionState()
-                return false
-            }
-
-            // marked内選択（相対）の整合
-            let loc = _selectedRangeInMarkedText.location
-            let len = _selectedRangeInMarkedText.length
-            if loc < 0 || len < 0 || (loc + len) > _markedText.length {
-                clearCompositionState()
-                return false
-            }
-        }
-
-        // 挿入点（置換なし）型のcomposingでは、基準点はキャレットに追従すべき。
-        // ここがズレるとFakeLineの差し替え行が別行になり、縦横ともズレて見える。
-        if let rep = _replacementRange, rep.isEmpty {
-            let caret = selectionRange.lowerBound
-            if caret < 0 || caret > n {
-                clearCompositionState()
-                return false
-            }
-
-            if rep.lowerBound != caret {
-                _replacementRange = caret..<caret
-                _markedTextRange = caret..<(caret + _markedText.length)
-                // _selectedRangeInMarkedText は「marked内相対」なのでそのまま
-            }
-        }
-
         return true
     }
 
     private func clearCompositionState() {
+        guard _replacementRange != nil || _markedText.length > 0 else { return }
         _replacementRange = nil
-        _markedTextRange = nil
         _markedText = NSAttributedString()
         _selectedRangeInMarkedText = NSRange(location: 0, length: 0)
-
-        _caretView.isHidden = false
+        updateCaretActiveStatus()
         needsDisplay = true
     }
 
@@ -2200,6 +2125,17 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
                     selectionRange = adjusted
                 } else {
                     updateCaretPosition()
+                }
+            }
+
+            // 別ビュー・外部からの編集で未確定範囲がずれないようにする。
+            if info.origin != ObjectIdentifier(self), let rep = _replacementRange {
+                if coordinates.oldRange.overlaps(rep) ||
+                    (rep.isEmpty && coordinates.oldRange.contains(rep.lowerBound)) ||
+                    (request.isEmpty && rep.contains(request.lowerBound)) {
+                    clearCompositionState()
+                } else {
+                    _replacementRange = coordinates.adjustedSelection(rep)
                 }
             }
 
