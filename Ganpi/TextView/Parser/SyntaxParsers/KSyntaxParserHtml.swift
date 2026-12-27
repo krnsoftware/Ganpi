@@ -35,11 +35,17 @@ final class KSyntaxParserHtml: KSyntaxParser {
 
     private var _lines: [KLineInfo] = []
 
-    private let _commentStartBytes: [UInt8] = [FC.lt, FC.exclamation, FC.minus, FC.minus] // <!--
-    private let _commentEndBytes:   [UInt8] = [FC.minus, FC.minus, FC.gt]                // -->
+    private let _commentStart = "<!--"
+    private let _commentEnd = "-->"
 
     private let _scriptLower: [UInt8] = Array("script".utf8)
     private let _styleLower:  [UInt8] = Array("style".utf8)
+
+    private let _spaces: [UInt8] = [FC.space, FC.tab]
+    private let _headingWhitespace: [UInt8] = [FC.space, FC.tab, FC.lf, FC.cr]
+    private let _nameStartBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_:".utf8)
+    private let _namePartBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_:0123456789-".utf8)
+    private let _entityBytes: [UInt8] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".utf8)
 
     // MARK: - Init
 
@@ -147,17 +153,16 @@ final class KSyntaxParserHtml: KSyntaxParser {
     }
 
     override func outline(in range: Range<Int>?) -> [KOutlineItem] {
-        let skeleton = storage.skeletonString
-        if skeleton.count == 0 { return [] }
+        if storage.count == 0 { return [] }
 
         let target: Range<Int> = {
             if let r = range {
-                let lower = max(0, min(r.lowerBound, skeleton.count))
-                let upper = max(0, min(r.upperBound, skeleton.count))
+                let lower = max(0, min(r.lowerBound, storage.count))
+                let upper = max(0, min(r.upperBound, storage.count))
                 if lower >= upper { return 0..<0 }
                 return lower..<upper
             }
-            return 0..<skeleton.count
+            return 0..<storage.count
         }()
 
         if target.isEmpty { return [] }
@@ -166,7 +171,7 @@ final class KSyntaxParserHtml: KSyntaxParser {
         if _lines.isEmpty { return [] }
 
         let startLine = storage.lineIndex(at: target.lowerBound)
-        let endLine = storage.lineIndex(at: min(max(target.lowerBound, target.upperBound - 1), skeleton.count - 1))
+        let endLine = storage.lineIndex(at: min(max(target.lowerBound, target.upperBound - 1), storage.count - 1))
 
         var items: [KOutlineItem] = []
         items.reserveCapacity(64)
@@ -186,10 +191,9 @@ final class KSyntaxParserHtml: KSyntaxParser {
             var i = max(lineRange.lowerBound, target.lowerBound)
             let end = min(lineRange.upperBound, target.upperBound)
 
-            while i < end {
-                if skeleton[i] != FC.lt { i += 1; continue }
-
-                guard let level = headingLevelIfStart(at: i, to: end, skeleton: skeleton) else {
+            while i < end, let open = storage.scan(in: i..<end, targets: [FC.lt], escape: nil) {
+                i = open.index
+                guard let level = headingLevelIfStart(at: i, to: end) else {
                     i += 1
                     continue
                 }
@@ -230,7 +234,6 @@ final class KSyntaxParserHtml: KSyntaxParser {
     /// 1行内で完結している <h1>..</h1> ～ <h6>..</h6> を拾う（現段階は単行限定）
     /// limit は「この位置より前のみ見る」（caret行で使う）
     private func collectHeadingsInLine(lineRange: Range<Int>, limit: Int) -> [HeadingHit] {
-        let skeleton = storage.skeletonString
         let end = min(lineRange.upperBound, limit)
         if end <= lineRange.lowerBound { return [] }
 
@@ -238,84 +241,25 @@ final class KSyntaxParserHtml: KSyntaxParser {
         hits.reserveCapacity(2)
 
         var i = lineRange.lowerBound
-        while i < end {
-            let b = skeleton[i]
-            if b != FC.lt {
+        while let open = storage.scan(in: i..<end, targets: [FC.lt], escape: nil) {
+            i = open.index
+            guard let level = headingLevelIfStart(at: i, to: end) else {
                 i += 1
                 continue
             }
 
-            // "<h" / "<H"
-            let hPos = i + 1
-            if hPos >= end { break }
-            let hb = skeleton[hPos]
-            if hb != UInt8(ascii: "h") && hb != UInt8(ascii: "H") {
-                i += 1
-                continue
-            }
+            // 従来通り、開始タグの最初の '>' までを読み飛ばす。
+            guard let gt = findByte(FC.gt, from: i + 3, to: end) else { break }
+            let openTagEnd = gt + 1
 
-            // 次が 1..6
-            let dPos = hPos + 1
-            if dPos >= end { break }
-            let db = skeleton[dPos]
-            if db < UInt8(ascii: "1") || db > UInt8(ascii: "6") {
-                i += 1
-                continue
-            }
-            let level = Int(db - UInt8(ascii: "0"))
-
-            // "<hN" の直後：属性等を飛ばして '>' を探す
-            var j = dPos + 1
-            while j < end {
-                if skeleton[j] == FC.gt { break }
-                j += 1
-            }
-            if j >= end { break }
-            let openTagEnd = j + 1
-            if openTagEnd > end { break }
-
-            // 同一行内で "</hN" を探す
-            var k = openTagEnd
-            var closeStart: Int? = nil
-            while k + 3 < end {
-                if skeleton[k] == FC.lt && skeleton[k + 1] == FC.slash {
-                    let ch = skeleton[k + 2]
-                    if ch == UInt8(ascii: "h") || ch == UInt8(ascii: "H") {
-                        let cd = skeleton[k + 3]
-                        if cd == db {
-                            closeStart = k
-                            break
-                        }
-                    }
-                }
-                k += 1
-            }
-            guard let closeStart else {
-                // 現段階では単行限定なので、閉じが無いものは拾わない
+            guard let closeStart = findHeadingCloseStart(level: level, from: openTagEnd, to: end) else {
                 i = openTagEnd
                 continue
             }
 
-            // 見出し本文範囲（trim）
-            var titleLower = openTagEnd
-            var titleUpper = closeStart
-
-            while titleLower < titleUpper {
-                let tb = skeleton[titleLower]
-                if tb == FC.space || tb == FC.tab { titleLower += 1; continue }
-                break
-            }
-            while titleUpper > titleLower {
-                let tb = skeleton[titleUpper - 1]
-                if tb == FC.space || tb == FC.tab { titleUpper -= 1; continue }
-                break
-            }
-
-            // 文字が空なら、最低でも openTagEnd..<openTagEnd にして空文字にする（後段で扱える）
-            let titleRange = titleLower..<titleUpper
-
+            // 現在位置表示では従来の見出し本文範囲を維持する。
+            let titleRange = trim(openTagEnd..<closeStart, allowed: _spaces)
             hits.append(HeadingHit(level: level, titleRange: titleRange, openStart: i))
-
             i = closeStart + 1
         }
 
@@ -356,8 +300,7 @@ final class KSyntaxParserHtml: KSyntaxParser {
                            collectSpans: Bool,
                            spans: inout [KAttributedSpan]) -> KEndState {
 
-        let skeleton = storage.skeletonString
-        let end = min(lineRange.upperBound, skeleton.count)
+        let end = min(lineRange.upperBound, storage.count)
         var i = max(lineRange.lowerBound, 0)
 
         var state = startState
@@ -375,14 +318,11 @@ final class KSyntaxParserHtml: KSyntaxParser {
         }
 
         while i < end {
-
             switch state {
-
             case .inComment:
-                if let close = findSequence(_commentEndBytes, from: i, to: end, skeleton: skeleton) {
-                    let closeEnd = min(close + _commentEndBytes.count, end)
-                    addSpan(i..<closeEnd, .comment)
-                    i = closeEnd
+                if let close = storage.find(_commentEnd, in: i..<end, direction: .forward) {
+                    addSpan(i..<close.upperBound, .comment)
+                    i = close.upperBound
                     state = .neutral
                 } else {
                     addSpan(i..<end, .comment)
@@ -390,7 +330,7 @@ final class KSyntaxParserHtml: KSyntaxParser {
                 }
 
             case .inScript:
-                if let closeTagStart = findCloseTagStart(nameLower: _scriptLower, from: i, to: end, skeleton: skeleton) {
+                if let closeTagStart = findCloseTagStart(nameLower: _scriptLower, from: i, to: end) {
                     i = closeTagStart
                     state = .neutral
                 } else {
@@ -398,7 +338,7 @@ final class KSyntaxParserHtml: KSyntaxParser {
                 }
 
             case .inStyle:
-                if let closeTagStart = findCloseTagStart(nameLower: _styleLower, from: i, to: end, skeleton: skeleton) {
+                if let closeTagStart = findCloseTagStart(nameLower: _styleLower, from: i, to: end) {
                     i = closeTagStart
                     state = .neutral
                 } else {
@@ -406,10 +346,9 @@ final class KSyntaxParserHtml: KSyntaxParser {
                 }
 
             case .inTagQuote(let kind, let quote):
-                if let q = findByte(quote, from: i, to: end, skeleton: skeleton) {
-                    let qEnd = min(q + 1, end)
-                    addSpan(i..<qEnd, .string)
-                    i = qEnd
+                if let q = findByte(quote, from: i, to: end) {
+                    addSpan(i..<(q + 1), .string)
+                    i = q + 1
                     state = .inTag(kind: kind)
                 } else {
                     addSpan(i..<end, .string)
@@ -417,21 +356,18 @@ final class KSyntaxParserHtml: KSyntaxParser {
                 }
 
             case .inTag(let kind):
-                let result = parseTagBody(from: i,
-                                          to: end,
-                                          skeleton: skeleton,
-                                          clampTo: requested,
-                                          kind: kind,
-                                          collectSpans: collectSpans,
-                                          addSpan: { r, role in addSpan(r, role) })
+                let result = parseTagBody(from: i, to: end, kind: kind, addSpan: addSpan)
                 i = result.nextIndex
                 state = result.endState
 
             case .neutral:
-                let b = skeleton[i]
+                // 通常の本文は、実際の '<' または '&' までまとめて読み飛ばす。
+                guard let hit = storage.scan(in: i..<end, targets: [FC.lt, FC.ampersand],
+                                             escape: nil) else { return state }
+                i = hit.index
 
-                if b == FC.ampersand {
-                    if let entityEnd = parseEntity(from: i, to: end, skeleton: skeleton) {
+                if hit.ascii == FC.ampersand {
+                    if let entityEnd = parseEntity(from: i, to: end) {
                         addSpan(i..<entityEnd, .number)
                         i = entityEnd
                     } else {
@@ -440,40 +376,27 @@ final class KSyntaxParserHtml: KSyntaxParser {
                     continue
                 }
 
-                if b == FC.lt {
-                    // comment
-                    if i + _commentStartBytes.count <= end,
-                       matchesPrefixIgnoreCase(_commentStartBytes, at: i, skeleton: skeleton, to: end) {
-
-                        if let close = findSequence(_commentEndBytes,
-                                                   from: i + _commentStartBytes.count,
-                                                   to: end,
-                                                   skeleton: skeleton) {
-                            let closeEnd = min(close + _commentEndBytes.count, end)
-                            addSpan(i..<closeEnd, .comment)
-                            i = closeEnd
-                            state = .neutral
-                        } else {
-                            addSpan(i..<end, .comment)
-                            i = end
-                            state = .inComment
-                        }
-                        continue
+                // comment
+                let commentStartEnd = i + _commentStart.utf8.count
+                if commentStartEnd <= end,
+                   storage.compare(i..<commentStartEnd, with: _commentStart) == 0 {
+                    if let close = storage.find(_commentEnd, in: commentStartEnd..<end,
+                                                direction: .forward) {
+                        addSpan(i..<close.upperBound, .comment)
+                        i = close.upperBound
+                        state = .neutral
+                    } else {
+                        addSpan(i..<end, .comment)
+                        i = end
+                        state = .inComment
                     }
-
-                    // tag / declaration
-                    let parsed = parseTag(from: i,
-                                          to: end,
-                                          skeleton: skeleton,
-                                          clampTo: requested,
-                                          collectSpans: collectSpans,
-                                          addSpan: { r, role in addSpan(r, role) })
-                    i = parsed.nextIndex
-                    state = parsed.endState
                     continue
                 }
 
-                i += 1
+                // tag / declaration
+                let parsed = parseTag(from: i, to: end, addSpan: addSpan)
+                i = parsed.nextIndex
+                state = parsed.endState
             }
         }
 
@@ -484,80 +407,49 @@ final class KSyntaxParserHtml: KSyntaxParser {
 
     private func parseTag(from index: Int,
                           to end: Int,
-                          skeleton: KSkeletonString,
-                          clampTo requested: Range<Int>,
-                          collectSpans: Bool,
                           addSpan: (Range<Int>, KFunctionalColor) -> Void) -> (nextIndex: Int, endState: KEndState) {
-
-        var i = index
-        let tagStart = i
-
-        // '<'
-        i += 1
+        var i = index + 1
 
         // '</' / '<!' / '<?'
         var prefix: UInt8? = nil
-        if i < end {
-            let p = skeleton[i]
-            if p == FC.slash || p == FC.exclamation || p == FC.question {
-                prefix = p
-                i += 1
-            }
+        if i < end, let p = storage.ascii(at: i),
+           p == FC.slash || p == FC.exclamation || p == FC.question {
+            prefix = p
+            i += 1
         }
-
-        addSpan(tagStart..<i, .tag)
+        addSpan(index..<i, .tag)
 
         let nameStart = i
-        if i < end, isHtmlNameStart(skeleton[i]) {
-            i += 1
-            while i < end, isHtmlNamePart(skeleton[i]) {
-                i += 1
-            }
+        if i < end, isHtmlNameStart(at: i) {
+            i = nameEnd(from: i, to: end)
         }
-
         if i > nameStart {
-            // 要素名・宣言名は .keyword
             addSpan(nameStart..<i, .keyword)
         }
 
-        // 開きタグのみ script/style を判定（閉じタグや <! ... は除外）
+        // 開きタグのみ script/style を判定（従来通り閉じタグや宣言を除外）。
         var kind: KTagOpenKind = .normal
         if prefix != FC.slash, prefix != FC.exclamation {
-            if isWordIgnoreCase(_scriptLower, in: nameStart..<i, skeleton: skeleton) {
+            if isWordIgnoreCase(_scriptLower, in: nameStart..<i) {
                 kind = .script
-            } else if isWordIgnoreCase(_styleLower, in: nameStart..<i, skeleton: skeleton) {
+            } else if isWordIgnoreCase(_styleLower, in: nameStart..<i) {
                 kind = .style
             }
         }
-
-        // タグ本文へ
-        let body = parseTagBody(from: i,
-                                to: end,
-                                skeleton: skeleton,
-                                clampTo: requested,
-                                kind: kind,
-                                collectSpans: collectSpans,
-                                addSpan: addSpan)
-
-        return (nextIndex: body.nextIndex, endState: body.endState)
+        return parseTagBody(from: i, to: end, kind: kind, addSpan: addSpan)
     }
 
     private func parseTagBody(from index: Int,
                               to end: Int,
-                              skeleton: KSkeletonString,
-                              clampTo requested: Range<Int>,
                               kind: KTagOpenKind,
-                              collectSpans: Bool,
                               addSpan: (Range<Int>, KFunctionalColor) -> Void) -> (nextIndex: Int, endState: KEndState) {
-
         var i = index
-        var state: KEndState = .inTag(kind: kind)
 
         while i < end {
-            let b = skeleton[i]
+            let b = storage.ascii(at: i)
 
             if b == FC.gt {
-                addSpan(i..<min(i + 1, end), .tag)
+                addSpan(i..<(i + 1), .tag)
                 i += 1
                 switch kind {
                 case .script: return (i, .inScript)
@@ -566,270 +458,170 @@ final class KSyntaxParserHtml: KSyntaxParser {
                 }
             }
 
-            // '=' を伴わないクオート文字列（DOCTYPE の PUBLIC "..." "..." など）も .string 扱い
-            if b == FC.doubleQuote || b == FC.singleQuote {
-                let quote = b
-                let start = i
-                i += 1
-                while i < end, skeleton[i] != quote {
-                    i += 1
+            // '=' を伴わないクオート文字列（DOCTYPE等）も .string 扱い。
+            if let quote = b, quote == FC.doubleQuote || quote == FC.singleQuote {
+                // HTMLの引用符ではバックスラッシュをエスケープとして扱わない。
+                guard let close = findByte(quote, from: i + 1, to: end) else {
+                    addSpan(i..<end, .string)
+                    return (end, .inTagQuote(kind: kind, quote: quote))
                 }
-                if i < end {
-                    i += 1
-                    addSpan(start..<i, .string)
-                    continue
-                } else {
-                    addSpan(start..<end, .string)
-                    state = .inTagQuote(kind: kind, quote: quote)
-                    return (end, state)
-                }
+                addSpan(i..<(close + 1), .string)
+                i = close + 1
+                continue
             }
 
             if b == FC.equals {
-                addSpan(i..<min(i + 1, end), .tag)
-                i += 1
-
-                i = skeleton.skipSpaces(from: i, to: end)
+                addSpan(i..<(i + 1), .tag)
+                i = skipSpaces(from: i + 1, to: end)
                 if i >= end { break }
 
-                let v = skeleton[i]
-                if v == FC.doubleQuote || v == FC.singleQuote {
-                    let quote = v
-                    let start = i
-                    i += 1
-                    while i < end, skeleton[i] != quote {
-                        i += 1
+                if let quote = storage.ascii(at: i), quote == FC.doubleQuote || quote == FC.singleQuote {
+                    guard let close = findByte(quote, from: i + 1, to: end) else {
+                        addSpan(i..<end, .string)
+                        return (end, .inTagQuote(kind: kind, quote: quote))
                     }
-                    if i < end {
-                        i += 1
-                        addSpan(start..<i, .string)
-                        continue
-                    } else {
-                        addSpan(start..<end, .string)
-                        state = .inTagQuote(kind: kind, quote: quote)
-                        return (end, state)
-                    }
+                    addSpan(i..<(close + 1), .string)
+                    i = close + 1
+                    continue
                 }
 
                 // クオート無し属性値
-                let start = i
-                while i < end {
-                    let c = skeleton[i]
-                    if c == FC.space || c == FC.tab || c == FC.gt { break }
-                    i += 1
-                }
-                if i > start {
-                    addSpan(start..<i, .string)
-                }
-
+                let valueEnd = storage.scan(in: i..<end, targets: [FC.space, FC.tab, FC.gt],
+                                             escape: nil)?.index ?? end
+                if i < valueEnd { addSpan(i..<valueEnd, .string) }
+                i = valueEnd
                 continue
             }
 
-            // 属性名や宣言中の名前相当（ここでは .tag に寄せる）
-            if isHtmlNameStart(b) {
-                let start = i
-                i += 1
-                while i < end, isHtmlNamePart(skeleton[i]) {
-                    i += 1
+            // 属性名や宣言中の名前相当。非ASCIIの名前も従来通り扱う。
+            if b?.isAsciiAlpha == true || b == FC.underscore || b == FC.colon || b == nil {
+                let range = storage.skip(in: i..<end, allowed: _namePartBytes,
+                                         includeNonASCII: true, direction: .forward) ?? (i..<i)
+                if !range.isEmpty {
+                    addSpan(range, .tag)
+                    i = range.upperBound
+                    continue
                 }
-                addSpan(start..<i, .tag)
-                continue
             }
 
             if b == FC.slash || b == FC.exclamation || b == FC.question {
-                addSpan(i..<min(i + 1, end), .tag)
+                addSpan(i..<(i + 1), .tag)
             }
-
             i += 1
         }
 
-        return (end, state)
+        return (end, .inTag(kind: kind))
     }
 
     // MARK: - Entity
 
-    private func parseEntity(from index: Int, to end: Int, skeleton: KSkeletonString) -> Int? {
-        // &name;  /  &#123;  /  &#x1A2B;
-        var i = index
-        if skeleton[i] != FC.ampersand { return nil }
-        i += 1
-        if i >= end { return nil }
+    private func parseEntity(from index: Int, to end: Int) -> Int? {
+        // &name; / &#123; / &#x1A2B; （従来の軽量判定、ASCII実体のみ）。
+        guard storage.ascii(at: index) == FC.ampersand else { return nil }
+        let first = index + 1
+        guard first < end else { return nil }
 
-        var seenOne = false
-
-        while i < end {
-            let b = skeleton[i]
-
-            if b == FC.semicolon {
-                if !seenOne { return nil }
-                return i + 1
-            }
-
-            if b == FC.numeric { // '#'
-                if seenOne { return nil }
-                seenOne = true
-                i += 1
-                continue
-            }
-
-            if b.isAsciiAlpha || b.isAsciiDigit || b == FC.underscore {
-                seenOne = true
-                i += 1
-                continue
-            }
-
-            if b == 0x78 || b == 0x58 { // x / X (hex)
-                seenOne = true
-                i += 1
-                continue
-            }
-
-            return nil
-        }
-
-        return nil
+        var i = first
+        if storage.ascii(at: i) == FC.numeric { i += 1 }
+        i = storage.skip(in: i..<end, allowed: _entityBytes, includeNonASCII: false,
+                         direction: .forward)?.upperBound ?? i
+        guard i > first, i < end, storage.ascii(at: i) == FC.semicolon else { return nil }
+        return i + 1
     }
 
     // MARK: - Close tag detection (script/style)
 
-    private func findCloseTagStart(nameLower: [UInt8], from index: Int, to end: Int, skeleton: KSkeletonString) -> Int? {
-        // </name>  または </name   > の形だけを閉じタグとして認める。
-        // ("</name not really>" のような文字列内パターンを誤検出しないため)
-
+    private func findCloseTagStart(nameLower: [UInt8], from index: Int, to end: Int) -> Int? {
+        // </name> または </name   > のみを閉じタグとして認める。
         var i = index
-        while i < end {
-            if skeleton[i] != FC.lt {
-                i += 1
-                continue
-            }
-
-            let slashIndex = i + 1
-            if slashIndex >= end {
-                return nil
-            }
-            if skeleton[slashIndex] != FC.slash {
-                i += 1
-                continue
-            }
-
-            let nameStart = slashIndex + 1
+        while let open = storage.find("</", in: i..<end, direction: .forward) {
+            i = open.lowerBound + 1
+            let nameStart = open.upperBound
             let nameEnd = nameStart + nameLower.count
-            if nameEnd > end {
-                return nil
-            }
+            if nameEnd > end { return nil }
 
-            if !isWordIgnoreCase(nameLower, in: nameStart..<nameEnd, skeleton: skeleton) {
-                i += 1
-                continue
-            }
+            if !isWordIgnoreCase(nameLower, in: nameStart..<nameEnd) { continue }
+            if nameEnd < end, isHtmlNamePart(at: nameEnd) { continue }
 
-            // "</scriptx" のようなケースを排除
-            if nameEnd < end, isHtmlNamePart(skeleton[nameEnd]) {
-                i += 1
-                continue
-            }
-
-            var j = nameEnd
-            while j < end {
-                let b = skeleton[j]
-                if b == FC.space || b == FC.tab {
-                    j += 1
-                    continue
-                }
-                break
-            }
-
-            if j < end, skeleton[j] == FC.gt {
-                return i
-            }
-
-            i += 1
+            let p = skipSpaces(from: nameEnd, to: end)
+            if p < end, storage.ascii(at: p) == FC.gt { return open.lowerBound }
         }
         return nil
     }
 
     // MARK: - Utilities
 
-    private func isHtmlNameStart(_ b: UInt8) -> Bool {
-        // HTML/XML 風: A-Z a-z _ :
-        return b.isAsciiAlpha || b == FC.underscore || b == FC.colon
+    private func skipSpaces(from start: Int, to end: Int) -> Int {
+        storage.skip(in: start..<end, allowed: _spaces, includeNonASCII: false,
+                     direction: .forward)?.upperBound ?? start
     }
 
-    private func isHtmlNamePart(_ b: UInt8) -> Bool {
-        // start + 0-9 -
-        return isHtmlNameStart(b) || b.isAsciiDigit || b == FC.minus
+    private func trim(_ range: Range<Int>, allowed: [UInt8]) -> Range<Int> {
+        let start = storage.skip(in: range, allowed: allowed, includeNonASCII: false,
+                                 direction: .forward)?.upperBound ?? range.lowerBound
+        let end = storage.skip(in: start..<range.upperBound, allowed: allowed, includeNonASCII: false,
+                               direction: .backward)?.lowerBound ?? range.upperBound
+        return start..<end
     }
 
-    private func lowerAscii(_ b: UInt8) -> UInt8 {
-        if b.isAsciiUpper { return b + 0x20 }
-        return b
+    private func isHtmlNameStart(at index: Int) -> Bool {
+        if let b = storage.ascii(at: index) {
+            return b.isAsciiAlpha || b == FC.underscore || b == FC.colon
+        }
+        return storage.skip(in: index..<(index + 1), allowed: _nameStartBytes,
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
     }
 
-    private func isWordIgnoreCase(_ wordLower: [UInt8], in range: Range<Int>, skeleton: KSkeletonString) -> Bool {
+    private func isHtmlNamePart(at index: Int) -> Bool {
+        if let b = storage.ascii(at: index) {
+            return b.isAsciiAlpha || b.isAsciiDigit || b == FC.underscore || b == FC.colon || b == FC.minus
+        }
+        return storage.skip(in: index..<(index + 1), allowed: _namePartBytes,
+                            includeNonASCII: true, direction: .forward)?.isEmpty == false
+    }
+
+    private func nameEnd(from start: Int, to end: Int) -> Int {
+        storage.skip(in: (start + 1)..<end, allowed: _namePartBytes, includeNonASCII: true,
+                     direction: .forward)?.upperBound ?? (start + 1)
+    }
+
+    private func isWordIgnoreCase(_ wordLower: [UInt8], in range: Range<Int>) -> Bool {
         if range.count != wordLower.count { return false }
-        var i = 0
-        while i < wordLower.count {
-            if lowerAscii(skeleton[range.lowerBound + i]) != wordLower[i] { return false }
-            i += 1
+        for (offset, expected) in wordLower.enumerated() {
+            guard let b = storage.ascii(at: range.lowerBound + offset),
+                  (b.isAsciiUpper ? b + 0x20 : b) == expected else { return false }
         }
         return true
     }
 
-    private func matchesPrefixIgnoreCase(_ word: [UInt8], at index: Int, skeleton: KSkeletonString, to end: Int) -> Bool {
-        if word.isEmpty { return true }
-        if index < 0 { return false }
-        if index + word.count > end { return false }
-
-        var i = 0
-        while i < word.count {
-            if lowerAscii(skeleton[index + i]) != lowerAscii(word[i]) { return false }
-            i += 1
-        }
-        return true
+    private func findByte(_ b: UInt8, from index: Int, to end: Int) -> Int? {
+        storage.scan(in: index..<end, targets: [b], escape: nil)?.index
     }
 
-    private func findSequence(_ seq: [UInt8], from index: Int, to end: Int, skeleton: KSkeletonString) -> Int? {
-        if seq.isEmpty { return index }
-        if index < 0 { return nil }
-        if index >= end { return nil }
-        if seq.count > (end - index) { return nil }
-
-        var i = index
-        let last = end - seq.count
-        while i <= last {
-            var j = 0
-            while j < seq.count {
-                if skeleton[i + j] != seq[j] { break }
-                j += 1
-            }
-            if j == seq.count { return i }
-            i += 1
-        }
-        return nil
-    }
-
-    private func findByte(_ b: UInt8, from index: Int, to end: Int, skeleton: KSkeletonString) -> Int? {
-        var i = index
-        while i < end {
-            if skeleton[i] == b { return i }
-            i += 1
-        }
-        return nil
-    }
-
-    private func headingLevelIfStart(at index: Int, to end: Int, skeleton: KSkeletonString) -> Int? {
+    private func headingLevelIfStart(at index: Int, to end: Int) -> Int? {
         // "<h1" ～ "<h6" / "<H1" ～ "<H6"
-        let hPos = index + 1
-        if hPos >= end { return nil }
-        let hb = skeleton[hPos]
-        if hb != UInt8(ascii: "h") && hb != UInt8(ascii: "H") { return nil }
+        guard index + 2 < end else { return nil }
+        let h = storage.ascii(at: index + 1)
+        guard h == UInt8(ascii: "h") || h == UInt8(ascii: "H"),
+              let digit = storage.ascii(at: index + 2),
+              digit >= UInt8(ascii: "1"), digit <= UInt8(ascii: "6") else { return nil }
+        return Int(digit - UInt8(ascii: "0"))
+    }
 
-        let dPos = hPos + 1
-        if dPos >= end { return nil }
-        let db = skeleton[dPos]
-        if db < UInt8(ascii: "1") || db > UInt8(ascii: "6") { return nil }
-
-        return Int(db - UInt8(ascii: "0"))
+    private func findHeadingCloseStart(level: Int, from index: Int, to end: Int) -> Int? {
+        let digit = UInt8(ascii: "0") + UInt8(level)
+        var i = index
+        while let close = storage.find("</", in: i..<end, direction: .forward) {
+            let hIndex = close.upperBound
+            if hIndex + 1 >= end { return nil }
+            let h = storage.ascii(at: hIndex)
+            if (h == UInt8(ascii: "h") || h == UInt8(ascii: "H")),
+               storage.ascii(at: hIndex + 1) == digit {
+                return close.lowerBound
+            }
+            i = close.lowerBound + 1
+        }
+        return nil
     }
 
     private struct HeadingCollectResult {
@@ -840,100 +632,31 @@ final class KSyntaxParserHtml: KSyntaxParser {
     private func collectHeadingUnlimited(from openStart: Int,
                                          headingLevel: Int,
                                          target: Range<Int>) -> HeadingCollectResult? {
-        let skeleton = storage.skeletonString
-        let totalEnd = min(target.upperBound, skeleton.count)
+        let totalEnd = min(target.upperBound, storage.count)
 
-        // 1) 開始タグの '>' を探す（無制限：target内で探す）
-        var i = openStart
-        while i < totalEnd, skeleton[i] != FC.gt { i += 1 }
-        if i >= totalEnd { return nil }
+        // 開始タグと閉じタグを target 内で探す（物理行を跨いでもよい）。
+        guard let gt = findByte(FC.gt, from: openStart, to: totalEnd) else { return nil }
+        let contentStart = gt + 1
+        guard contentStart < totalEnd,
+              let closeStart = findHeadingCloseStart(level: headingLevel, from: contentStart,
+                                                      to: totalEnd) else { return nil }
 
-        let contentStart = i + 1
-        if contentStart >= totalEnd { return nil }
-
-        // 2) 閉じタグ "</hN" を探す（無制限：target内）
-        let digit = UInt8(ascii: "0") + UInt8(headingLevel)
-        var closeStart: Int? = nil
-
-        var j = contentStart
-        while j + 3 < totalEnd {
-            if skeleton[j] == FC.lt && skeleton[j + 1] == FC.slash {
-                let h = skeleton[j + 2]
-                if h == UInt8(ascii: "h") || h == UInt8(ascii: "H") {
-                    if skeleton[j + 3] == digit {
-                        closeStart = j
-                        break
-                    }
-                }
-            }
-            j += 1
-        }
-        guard let closeStart else { return nil }
-
-        // 3) タグを飛ばして「最初のテキスト塊」をタイトルにする（span等が先頭でも空にならない）
-        var titleLower = contentStart
-        var titleUpper = closeStart
-
+        // タグを飛ばし、最初のテキスト塊をアウトラインのタイトルにする。
         var p = contentStart
-        var foundTextStart: Int? = nil
-        var foundTextEnd: Int? = nil
-
+        var title = contentStart..<contentStart
         while p < closeStart {
-            let b = skeleton[p]
-
-            if b == FC.lt {
-                // タグを '>' までスキップ
-                p += 1
-                while p < closeStart, skeleton[p] != FC.gt { p += 1 }
-                if p < closeStart { p += 1 }
+            p = storage.skip(in: p..<closeStart, allowed: _headingWhitespace, includeNonASCII: false,
+                             direction: .forward)?.upperBound ?? p
+            if p >= closeStart { break }
+            if storage.ascii(at: p) == FC.lt {
+                p = findByte(FC.gt, from: p + 1, to: closeStart).map { $0 + 1 } ?? closeStart
                 continue
             }
-
-            if b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr {
-                p += 1
-                continue
-            }
-
-            // テキスト開始
-            foundTextStart = p
-            var q = p
-            while q < closeStart {
-                if skeleton[q] == FC.lt { break }
-                q += 1
-            }
-            foundTextEnd = q
+            let textEnd = findByte(FC.lt, from: p, to: closeStart) ?? closeStart
+            title = trim(p..<textEnd, allowed: _headingWhitespace)
             break
         }
 
-        if let s = foundTextStart, let e = foundTextEnd {
-            titleLower = s
-            titleUpper = e
-        } else {
-            titleLower = contentStart
-            titleUpper = contentStart
-        }
-
-        // trim（space/tab/LF/CR）
-        while titleLower < titleUpper {
-            let b = skeleton[titleLower]
-            if b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr {
-                titleLower += 1
-                continue
-            }
-            break
-        }
-        while titleUpper > titleLower {
-            let b = skeleton[titleUpper - 1]
-            if b == FC.space || b == FC.tab || b == FC.lf || b == FC.cr {
-                titleUpper -= 1
-                continue
-            }
-            break
-        }
-
-        let titleRange = titleLower..<titleUpper
-        let nextIndex = min(closeStart + 1, totalEnd)
-        return HeadingCollectResult(titleRange: titleRange, nextIndex: nextIndex)
+        return HeadingCollectResult(titleRange: title, nextIndex: min(closeStart + 1, totalEnd))
     }
-    
 }
