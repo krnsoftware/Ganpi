@@ -2050,7 +2050,23 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         let index: Int
         let offset: Int
         if let rep = _replacementRange, let mark = markedTextRange {
-            // 候補ウィンドウは従来どおり未確定文字列の開始点に出す。
+            // 仮想文書上のUTF-16座標を、未確定文字列内の座標へ変換する。
+            if let requested = KInputTextContext.checkedRange(range),
+               requested.lowerBound >= mark.lowerBound, requested.lowerBound <= mark.upperBound {
+                let lower = requested.lowerBound - mark.lowerBound
+                let upper = min(requested.upperBound, mark.upperBound) - mark.lowerBound
+                let relative = lower..<upper
+                if let window,
+                   let result = _layoutManager.lines.firstRectForMarkedText(replacementRange: rep,
+                                                                            attrString: _markedText,
+                                                                            range: relative) {
+                    actualRange?.pointee = NSRange(location: mark.lowerBound + result.actualRange.lowerBound,
+                                                   length: result.actualRange.count)
+                    return window.convertToScreen(convert(result.rect, to: nil))
+                }
+            }
+
+            // 範囲が不明、またはFakeLineを生成できない場合は従来の位置を使う。
             index = rep.lowerBound
             offset = mark.lowerBound
         } else {

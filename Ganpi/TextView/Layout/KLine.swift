@@ -334,6 +334,13 @@ final class KFakeLine : KLine {
     private let _attributedString: NSAttributedString
     
     override var ctLine: CTLine? { _ctLine }
+
+    var utf16Length: Int { _attributedString.length }
+
+    // FakeLine内のUTF-16座標。描画と同じCTLine・折り返しオフセットを使う。
+    func offset(atUTF16 index: Int) -> CGFloat {
+        CTLineGetOffsetForStringIndex(_ctLine, index, nil) + wordWrapOffset
+    }
     
     override var width: CGFloat {
         return _cachedOffsets.last ?? 0
@@ -412,14 +419,13 @@ final class KFakeLine : KLine {
         
         super.init(range: 0..<0, hardLineIndex: hardLineIndex, softLineIndex: softLineIndex, wordWrapOffset: wordWrapOffset, layoutManager: layoutManager, textStorageRef: textStorageRef)
         
-        let string = _attributedString.string
-        var offsets: [CGFloat] = []
-        for i in 0...string.count {
-            let prefixCount = string.index(string.startIndex, offsetBy: i).utf16Offset(in: string)
-            let offset = CTLineGetOffsetForStringIndex(_ctLine, prefixCount, nil)
-            offsets.append(offset)
+        var offsets: [CGFloat] = [CTLineGetOffsetForStringIndex(_ctLine, 0, nil)]
+        var utf16Index = 0
+        for character in _attributedString.string {
+            utf16Index += character.utf16.count
+            offsets.append(CTLineGetOffsetForStringIndex(_ctLine, utf16Index, nil))
         }
-        _cachedOffsets = offsets.isEmpty ? [0.0] : offsets
+        _cachedOffsets = offsets
     }
 }
 
@@ -535,11 +541,25 @@ final class KLines: CustomStringConvertible {
         case temporary // currently no use.
     }
     
+    private struct KFakeLineLayout {
+        let lines: [KFakeLine]
+        let hardLineIndex: Int
+        let firstLineIndex: Int
+        let originalLineCount: Int
+        let insertedUTF16Start: Int
+        let layoutRects: KLayoutRects
+    }
+
     // 外部から特定の行について別のAttributedStringを挿入することができる。
-    // log(muAttrString.debugAttributeSummary(firstN: 6),from:self)
     func addIMFakeLine(replacementRange: Range<Int>,
                        attrString: NSAttributedString,
                        selectedRangeInMarkedText: NSRange?) {
+        installFakeLineLayout(makeIMFakeLineLayout(replacementRange: replacementRange,
+                                                   attrString: attrString))
+    }
+
+    private func makeIMFakeLineLayout(replacementRange: Range<Int>,
+                                      attrString: NSAttributedString) -> KFakeLineLayout? {
 
         let muAttrString = NSMutableAttributedString(attributedString: attrString)
 
@@ -555,7 +575,7 @@ final class KLines: CustomStringConvertible {
         
         guard let textStorageRef = _textStorageRef else {
             log("_textStorageRef is nil.", from: self)
-            return
+            return nil
         }
 
         // 本文と同じ計測条件へ揃える
@@ -601,7 +621,7 @@ final class KLines: CustomStringConvertible {
             muAttrString.addAttribute(.underlineColor, value: colorValue, range: range)
         }
 
-        addFakeLineCore(replacementRange: replacementRange, insertedAttrString: muAttrString)
+        return makeFakeLineLayout(replacementRange: replacementRange, insertedAttrString: muAttrString)
     }
 
     // completion 用：選択範囲等は不要
@@ -619,61 +639,88 @@ final class KLines: CustomStringConvertible {
             .foregroundColor: NSColor.secondaryLabelColor
         ], range: NSRange(location: 0, length: muAttrString.length))
 
-        addFakeLineCore(replacementRange: replacementRange, insertedAttrString: muAttrString)
+        installFakeLineLayout(makeFakeLineLayout(replacementRange: replacementRange,
+                                                  insertedAttrString: muAttrString))
     }
 
-    // 共通部分：fakeLine の構築・配列への反映
-    private func addFakeLineCore(replacementRange: Range<Int>, insertedAttrString: NSAttributedString) {
-
-        _fakeLines = []
-
-        guard let textStorageRef = _textStorageRef else { print("\(#function) - textStorageRef is nil"); return }
-        guard let layoutManager = _layoutManager else { print("\(#function) - layoutManagerRef is nil"); return }
-
-        guard let hardLineIndex = lineAt(characterIndex: replacementRange.lowerBound)?.hardLineIndex else {
-            print("\(#function) - replacementRange.lowerBound is out of range")
-            return
-        }
-        _replaceLineNumber = hardLineIndex
-
-        guard let hardRange = hardLineRange(hardLineIndex: hardLineIndex) else {
-            print("\(#function) - hardLineIndex:\(hardLineIndex) is out of range")
-            return
-        }
-
-        guard let layoutRects = _layoutManager?.makeLayoutRects() else {
-            print("\(#function): layoutRects is nil")
-            return
-        }
+    // FakeLineの構築と_linesへの反映を分け、描画前でも同じレイアウトを取得できるようにする。
+    private func makeFakeLineLayout(replacementRange: Range<Int>,
+                                    insertedAttrString: NSAttributedString) -> KFakeLineLayout? {
+        guard let textStorageRef = _textStorageRef, let layoutManager = _layoutManager,
+              let hardLineIndex = lineAt(characterIndex: replacementRange.lowerBound)?.hardLineIndex,
+              let hardRange = hardLineRange(hardLineIndex: hardLineIndex),
+              let firstLineIndex = lineArrayIndex(for: hardLineIndex),
+              let originalLineCount = countSoftLinesOf(hardLineIndex: hardLineIndex),
+              let layoutRects = layoutManager.makeLayoutRects() else { return nil }
 
         // replacementRange は編集中に行境界とズレることがあるため、hardRange にクランプしてから分割する
         let repLo = max(hardRange.lowerBound, min(replacementRange.lowerBound, hardRange.upperBound))
         let repHi = max(repLo, min(replacementRange.upperBound, hardRange.upperBound))
         let rep = repLo..<repHi
 
-        if let lineA = textStorageRef.attributedString(for: hardRange.lowerBound..<rep.lowerBound,
-                                                       tabWidth: nil,
-                                                       withoutColors: false),
-           let lineB = textStorageRef.attributedString(for: rep.upperBound..<hardRange.upperBound,
-                                                       tabWidth: nil,
-                                                       withoutColors: false) {
+        guard let lineA = textStorageRef.attributedString(for: hardRange.lowerBound..<rep.lowerBound,
+                                                           tabWidth: nil,
+                                                           withoutColors: false),
+              let lineB = textStorageRef.attributedString(for: rep.upperBound..<hardRange.upperBound,
+                                                           tabWidth: nil,
+                                                           withoutColors: false) else { return nil }
 
-            let fullLine = NSMutableAttributedString()
-            fullLine.append(lineA)
-            fullLine.append(insertedAttrString)
-            fullLine.append(lineB)
+        let fullLine = NSMutableAttributedString()
+        fullLine.append(lineA)
+        fullLine.append(insertedAttrString)
+        fullLine.append(lineB)
 
-            let width: CGFloat? = layoutManager.wordWrap
+        let width: CGFloat? = layoutManager.wordWrap
             ? layoutRects.textRegionWidth - layoutRects.textEdgeInsets.right
             : nil
 
-            _fakeLines.append(contentsOf: layoutManager.makeFakeLines(from: fullLine,
-                                                                      hardLineIndex: hardLineIndex,
-                                                                      width: width))
+        let fakeLines = layoutManager.makeFakeLines(from: fullLine, hardLineIndex: hardLineIndex, width: width)
+        guard !fakeLines.isEmpty else { return nil }
+        return KFakeLineLayout(lines: fakeLines, hardLineIndex: hardLineIndex,
+                               firstLineIndex: firstLineIndex, originalLineCount: originalLineCount,
+                               insertedUTF16Start: lineA.length, layoutRects: layoutRects)
+    }
+
+    private func installFakeLineLayout(_ layout: KFakeLineLayout?) {
+        removeFakeLines()
+        guard let layout else { return }
+        _fakeLines = layout.lines
+        _replaceLineNumber = layout.hardLineIndex
+        _replaceLineIndex = layout.firstLineIndex
+        _replaceLineCount = layout.originalLineCount
+    }
+
+    // 未確定文字列内のUTF-16範囲をView座標の矩形へ変換する。
+    // FakeLineの配列には反映せず、問い合わせ時点のレイアウトだけを使用する。
+    // 複数のソフト行に跨る場合は最初の行の範囲を返す。
+    func firstRectForMarkedText(replacementRange: Range<Int>,
+                                attrString: NSAttributedString,
+                                range: Range<Int>) -> (rect: CGRect, actualRange: Range<Int>)? {
+        guard range.lowerBound >= 0, range.upperBound <= attrString.length,
+              let layoutManager = _layoutManager,
+              let layout = makeIMFakeLineLayout(replacementRange: replacementRange, attrString: attrString) else {
+            return nil
         }
 
-        _replaceLineCount = countSoftLinesOf(hardLineIndex: _replaceLineNumber)
-        _replaceLineIndex = lineArrayIndex(for: _replaceLineNumber)
+        let insertedStart = layout.insertedUTF16Start
+        let lower = insertedStart + range.lowerBound
+        let upper = insertedStart + range.upperBound
+        var fragmentStart = 0
+        for (index, line) in layout.lines.enumerated() {
+            let fragmentEnd = fragmentStart + line.utf16Length
+            // 折り返しの境界では通常のKLinesと同様に次の行を選ぶ。
+            if lower < fragmentEnd || (index == layout.lines.count - 1 && lower == fragmentEnd) {
+                let end = min(upper, fragmentEnd)
+                let x0 = line.offset(atUTF16: lower - fragmentStart)
+                let x1 = line.offset(atUTF16: end - fragmentStart)
+                let origin = layout.layoutRects.linePosition(at: layout.firstLineIndex + index)
+                let rect = CGRect(x: origin.x + min(x0, x1), y: origin.y,
+                                  width: abs(x1 - x0), height: layoutManager.lineHeight)
+                return (rect, range.lowerBound..<(end - insertedStart))
+            }
+            fragmentStart = fragmentEnd
+        }
+        return nil
     }
 
     // 挿入された文字列の直前の文字の .foregroundColor を取得する
