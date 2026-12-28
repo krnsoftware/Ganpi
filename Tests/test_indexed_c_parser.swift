@@ -8,6 +8,7 @@ enum KDirection: Int {
 
 protocol KTextStorageReadable: AnyObject {
     var count: Int { get }
+    var hardLineCount: Int { get }
     func lineIndex(at characterIndex: Int) -> Int
     func lineRange(atLineIndex lineIndex: Int) -> Range<Int>
     func ascii(at index: Int) -> UInt8?
@@ -16,6 +17,7 @@ protocol KTextStorageReadable: AnyObject {
     func scan(in range: Range<Int>, targets: [UInt8], escape: UInt8?) -> (index: Int, ascii: UInt8)?
     func skip(in range: Range<Int>, allowed: [UInt8], includeNonASCII: Bool, direction: KDirection) -> Range<Int>?
     func string(in range: Range<Int>) -> String
+    func stringIfValid(in range: Range<Int>) -> String?
 }
 
 final class KTextStorage: KTextStorageReadable {
@@ -28,6 +30,7 @@ final class KTextStorage: KTextStorageReadable {
     }
 
     var count: Int { _indexed.count }
+    var hardLineCount: Int { _newlines.count + 1 }
 
     private func rebuildLineIndex() {
         _newlines = (0..<count).filter { ascii(at: $0) == FC.lf }
@@ -74,6 +77,10 @@ final class KTextStorage: KTextStorageReadable {
     func string(in range: Range<Int>) -> String {
         try! _indexed.string(in: range)
     }
+
+    func stringIfValid(in range: Range<Int>) -> String? {
+        try? _indexed.string(in: range)
+    }
 }
 
 enum KSyntaxType { case c }
@@ -81,6 +88,14 @@ enum KFunctionalColor: String, Equatable { case keyword, comment, string, number
 struct KAttributedSpan: Equatable {
     let range: Range<Int>
     let role: KFunctionalColor
+}
+
+struct KOutlineItem {
+    enum Kind { case `class`, module, method, heading }
+    let kind: Kind
+    let nameRange: Range<Int>
+    let level: Int
+    let isSingleton: Bool
 }
 
 class KSyntaxParser {
@@ -101,6 +116,8 @@ class KSyntaxParser {
         (0, 0, 0, 0)
     }
     func attributes(in range: Range<Int>, tabWidth: Int) -> [KAttributedSpan] { [] }
+    func outline(in range: Range<Int>?) -> [KOutlineItem] { [] }
+    func currentContext(at index: Int) -> (outer: String?, inner: String?) { (nil, nil) }
     func makeSpan(range: Range<Int>, role: KFunctionalColor) -> KAttributedSpan {
         KAttributedSpan(range: range, role: role)
     }
@@ -249,13 +266,139 @@ struct KIndexedCParserTests {
             _ = parser.attributes(in: storage.lineRange(atLineIndex: last), tabWidth: 4)
             let fresh = KSyntaxParserC(storage: storage)
             check(spans(parser) == spans(fresh), "Cached lexical state after edit")
+            check(parser.outline(in: nil).map { $0.nameRange } == fresh.outline(in: nil).map { $0.nameRange },
+                  "Cached outline after edit")
+            let caret = next(storage.count + 1)
+            let cached = parser.currentContext(at: caret)
+            let expected = fresh.currentContext(at: caret)
+            check(cached.outer == expected.outer && cached.inner == expected.inner,
+                  "Cached function context after edit")
         }
+    }
+
+    static func names(_ parser: KSyntaxParser, in range: Range<Int>? = nil) -> [String] {
+        parser.outline(in: range).map { parser.storage.string(in: $0.nameRange) }
+    }
+
+    static func locate(_ text: String, in storage: KTextStorageReadable) -> Range<Int> {
+        guard let range = storage.find(text, in: 0..<storage.count, direction: .forward) else {
+            fatalError("Missing test marker: " + text)
+        }
+        return range
+    }
+
+    static func checkContext(_ parser: KSyntaxParser, at marker: String, name: String?) {
+        let index = locate(marker, in: parser.storage).lowerBound
+        let context = parser.currentContext(at: index)
+        check(context.outer == nil && context.inner == name, "Function context at " + marker)
+    }
+
+    static func functionTests() {
+        let source = [
+            "#define DECLARE(name) \\",
+            "    int name(void) { return 0; }",
+            "#define BRACES { }",
+            "typedef int signature(int);",
+            "typedef int (*callback)(int);",
+            "int prototype(void (*parameter)(int));",
+            "int (*global_callback)(int);",
+            "struct record { int field; };",
+            "enum Color { RED, BLUE };",
+            "static int array[] = { 1, 2 };",
+            "int value = call(0);",
+            "static const char *",
+            "first(int x, void (*callback)(int))",
+            "{",
+            "    const char *s = \"} ignored {\";",
+            "    // } ignored",
+            "    if (x) { /* inner_first */ callback(x); }",
+            "    return s;",
+            "}",
+            "/* outside_first */",
+            "__attribute__((unused)) int",
+            "second(void) __attribute__((noinline)) { /* inner_second */ return 0; }",
+            "[[maybe_unused]] static int third(void) { /* inner_third */ return 0; }",
+            "int annotated(void) [[maybe_unused]] { /* inner_annotated */ return 0; }",
+            "int FILE(void) { return 0; }",
+            "int last(void) { /* inner_last */"
+        ].joined(separator: "\n")
+        let storage = KTextStorage(source)
+        let parser = KSyntaxParserC(storage: storage)
+        // アウトラインを生成する前にも、必要な位置まで構造を解析できる。
+        checkContext(parser, at: "inner_first", name: "first()")
+        checkContext(parser, at: "first(int", name: nil)
+        checkContext(parser, at: "outside_first", name: nil)
+        checkContext(parser, at: "inner_second", name: "second()")
+        checkContext(parser, at: "inner_third", name: "third()")
+        checkContext(parser, at: "inner_annotated", name: "annotated()")
+        checkContext(parser, at: "inner_last", name: "last()")
+        check(parser.currentContext(at: storage.count).inner == "last()", "Unfinished function at EOF")
+        check(names(parser) == ["first", "second", "third", "annotated", "FILE", "last"],
+              "Function definitions only; not declarations, macros or initializers")
+        let items = parser.outline(in: nil)
+        check(items.allSatisfy { $0.kind == .method && $0.level == 0 && !$0.isSingleton },
+              "Top-level function outline items")
+        check(names(parser, in: items[1].nameRange) == ["second"], "Range-filtered outline")
+        check(names(parser, in: 0..<0).isEmpty, "Empty outline range")
+
+        let empty = KSyntaxParserC(storage: KTextStorage(""))
+        check(names(empty).isEmpty && empty.currentContext(at: 0).inner == nil, "Empty document")
+        check(parser.currentContext(at: -1).inner == nil &&
+              parser.currentContext(at: storage.count + 1).inner == nil, "Invalid context position")
+    }
+
+    static func functionCacheTests() {
+        // 関数名と本体が128行のキャッシュ境界をまたぐ文書。
+        let lines = Array(repeating: "// filler", count: 127) + [
+            "int across(",
+            "    int x)",
+            "{",
+            "    /* body_across */ return x;",
+            "}",
+            "int tail(void) { /* body_tail */ return 0; }"
+        ]
+        let storage = KTextStorage(lines.joined(separator: "\n"))
+        let parser = KSyntaxParserC(storage: storage)
+        checkContext(parser, at: "body_across", name: "across()")
+        check(names(parser) == ["across", "tail"], "Outline across cache boundary")
+        checkContext(parser, at: "body_tail", name: "tail()")
+
+        // 名前が前の区画にある場合も、編集前の範囲を残さない。
+        let rename = storage.replace(in: locate("across", in: storage), with: "renamed")
+        parser.noteEdit(oldRange: rename.oldRange, newCount: rename.newRange.count)
+        check(names(parser) == ["renamed", "tail"], "Rename across cache boundary")
+        checkContext(parser, at: "body_across", name: "renamed()")
+
+        // 本体のある後方区画だけを変更し、宣言をプロトタイプにする。
+        let open = locate("{", in: storage).lowerBound
+        let close = locate("}", in: storage).upperBound
+        let bodyEdit = storage.replace(in: open..<close, with: ";")
+        parser.noteEdit(oldRange: bodyEdit.oldRange, newCount: bodyEdit.newRange.count)
+        check(names(parser) == ["tail"], "Prototype after editing function body")
+        checkContext(parser, at: "body_tail", name: "tail()")
+        check(names(parser) == names(KSyntaxParserC(storage: storage)), "Outline agrees with fresh parser")
+
+        // 関数本体そのものが複数の区画にまたがる場合。
+        let longLines = ["int longFunction(void) {"] +
+            Array(repeating: "// filler", count: 260) +
+            ["    /* long_body */ return 0;", "}", "/* after_long */"]
+        let longStorage = KTextStorage(longLines.joined(separator: "\n"))
+        let longParser = KSyntaxParserC(storage: longStorage)
+        checkContext(longParser, at: "long_body", name: "longFunction()")
+        checkContext(longParser, at: "after_long", name: nil)
+        check(names(longParser) == ["longFunction"], "Function body across multiple blocks")
+        let closing = locate("}", in: longStorage)
+        check(longParser.currentContext(at: closing.lowerBound).inner == "longFunction()" &&
+              longParser.currentContext(at: closing.upperBound).inner == nil,
+              "Context ends after closing brace")
     }
 
     static func main() {
         ordinaryTests()
         lineContinuationTests()
         editingTests()
+        functionTests()
+        functionCacheTests()
         print("All indexed C parser tests passed. (\(checks) checks)")
     }
 }

@@ -5,7 +5,7 @@
 
 import Foundation
 
-// Cの基本的な字句着色。構文解析・アウトライン生成は行わない。
+// Cの字句着色・関数のアウトライン生成。
 final class KSyntaxParserC: KSyntaxParser {
 
     private enum KLexicalState: Equatable {
@@ -53,6 +53,10 @@ final class KSyntaxParserC: KSyntaxParser {
         if line < _lineStates.count {
             _lineStates.removeSubrange(line..<_lineStates.count)
         }
+        let block = line / _structureBlockSize
+        if block < _structureBlocks.count {
+            _structureBlocks.removeSubrange(block..<_structureBlocks.count)
+        }
     }
 
     override func ensureUpToDate(for range: Range<Int>) {
@@ -79,20 +83,239 @@ final class KSyntaxParserC: KSyntaxParser {
         var spans: [KAttributedSpan] = []
 
         // ワードラップした行でも、物理行の先頭から解析する。
-        _ = parseLine(storage.lineRange(atLineIndex: line), startState: state) { tokenRange, role in
+        _ = parseLine(storage.lineRange(atLineIndex: line), startState: state, emit: { tokenRange, role in
             let lower = max(range.lowerBound, tokenRange.lowerBound)
             let upper = min(range.upperBound, tokenRange.upperBound)
             if lower < upper {
                 spans.append(self.makeSpan(range: lower..<upper, role: role))
             }
-        }
+        })
 
         return spans
+    }
+
+    // MARK: - アウトライン・コンテキスト
+
+    private enum KStructureToken: Equatable {
+        case word, symbol, literal
+    }
+
+    private struct KStructureState {
+        var lexical = KEndState()
+        var braceDepth = 0
+        var parenDepth = 0
+        var bracketDepth = 0
+        var inInitializer = false
+        var lastWord: Range<Int>?
+        var candidate: Range<Int>?
+        var annotationPending = false
+        var context: Range<Int>?
+
+        var atTopLevel: Bool {
+            braceDepth == 0 && parenDepth == 0 && bracketDepth == 0
+        }
+
+        mutating func resetDeclaration() {
+            inInitializer = false
+            lastWord = nil
+            candidate = nil
+            annotationPending = false
+        }
+    }
+
+    private struct KContextChange {
+        let index: Int
+        let name: Range<Int>?
+    }
+
+    private struct KStructureBlock {
+        let initialContext: Range<Int>?
+        let endState: KStructureState
+        let items: [KOutlineItem]
+        let changes: [KContextChange]
+    }
+
+    private let _structureBlockSize = 128
+    private var _structureBlocks: [KStructureBlock] = []
+
+    // 着色用のユーザー定義キーワードには依存しない。
+    private static let _reservedNames: Set<String> = [
+        "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex",
+        "_Decimal32", "_Decimal64", "_Decimal128", "_Generic", "_Imaginary",
+        "_Noreturn", "_Static_assert", "_Thread_local",
+        "alignas", "alignof", "auto", "bool", "break", "case", "char", "const",
+        "constexpr", "continue", "default", "do", "double", "else", "enum",
+        "extern", "false", "float", "for", "goto", "if", "inline", "int",
+        "long", "nullptr", "register", "restrict", "return", "short", "signed",
+        "sizeof", "static", "static_assert", "struct", "switch", "thread_local",
+        "true", "typedef", "typeof", "typeof_unqual", "union", "unsigned",
+        "void", "volatile", "while", "__typeof", "__typeof__", "__alignof", "__alignof__"
+    ]
+    private static let _annotationNames: Set<String> = [
+        "__attribute__", "__attribute", "__declspec", "asm", "__asm", "__asm__"
+    ]
+
+    override func outline(in range: Range<Int>?) -> [KOutlineItem] {
+        guard storage.count > 0 else { return [] }
+        if let range, range.isEmpty { return [] }
+        ensureStructure(through: storage.hardLineCount - 1)
+        return _structureBlocks.flatMap { block in
+            guard let range else { return block.items }
+            return block.items.filter { $0.nameRange.overlaps(range) }
+        }
+    }
+
+    override func currentContext(at index: Int) -> (outer: String?, inner: String?) {
+        guard index >= 0, index <= storage.count, storage.count > 0 else { return (nil, nil) }
+        let line = storage.lineIndex(at: index)
+        ensureStructure(through: line)
+        let block = _structureBlocks[line / _structureBlockSize]
+
+        // 現在位置以前に発生した最後のコンテキスト変更を二分探索する。
+        var lo = 0
+        var hi = block.changes.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if block.changes[mid].index <= index { lo = mid + 1 }
+            else { hi = mid }
+        }
+        let nameRange = lo == 0 ? block.initialContext : block.changes[lo - 1].name
+        let name = nameRange.flatMap { storage.stringIfValid(in: $0) }
+        return (nil, name.map { $0 + "()" })
+    }
+
+    private func ensureStructure(through line: Int) {
+        let target = line / _structureBlockSize
+        guard target >= _structureBlocks.count else { return }
+        let lineCount = storage.hardLineCount
+        var state = _structureBlocks.last?.endState ?? KStructureState()
+
+        while _structureBlocks.count <= target {
+            let firstLine = _structureBlocks.count * _structureBlockSize
+            let lastLine = min(firstLine + _structureBlockSize, lineCount)
+            let initialContext = state.context
+            var items: [KOutlineItem] = []
+            var changes: [KContextChange] = []
+            for lineIndex in firstLine..<lastLine {
+                scanStructureLine(storage.lineRange(atLineIndex: lineIndex), state: &state,
+                                  items: &items, changes: &changes)
+            }
+            _structureBlocks.append(KStructureBlock(initialContext: initialContext, endState: state,
+                                                    items: items, changes: changes))
+        }
+    }
+
+    private func scanStructureLine(_ lineRange: Range<Int>, state: inout KStructureState,
+                                   items: inout [KOutlineItem], changes: inout [KContextChange]) {
+        func show(_ name: Range<Int>?, at index: Int) {
+            guard state.context != name else { return }
+            state.context = name
+            changes.append(KContextChange(index: index, name: name))
+        }
+
+        func consume(_ range: Range<Int>, _ token: KStructureToken) {
+            let symbol = token == .symbol ? storage.ascii(at: range.lowerBound) : nil
+
+            // 関数本体・構造体・初期化子の内部では中括弧だけを追跡する。
+            if state.braceDepth > 0 {
+                if symbol == FC.leftBrace { state.braceDepth += 1 }
+                if symbol == FC.rightBrace {
+                    state.braceDepth -= 1
+                    if state.braceDepth == 0, state.context != nil {
+                        show(nil, at: range.upperBound)
+                        state.resetDeclaration()
+                    }
+                }
+                return
+            }
+
+            if symbol == FC.leftBrace {
+                if state.atTopLevel {
+                    // 引数括弧の閉じた候補があり、初期化式でなければ関数定義。
+                    if !state.inInitializer, let name = state.candidate {
+                        items.append(KOutlineItem(kind: .method, nameRange: name, level: 0, isSingleton: false))
+                        show(name, at: range.lowerBound)
+                    }
+                    state.lastWord = nil
+                    state.candidate = nil
+                    state.annotationPending = false
+                }
+                state.braceDepth = 1
+                return
+            }
+
+            if symbol == FC.leftParen {
+                if state.atTopLevel {
+                    if !state.inInitializer, !state.annotationPending {
+                        state.candidate = state.lastWord
+                    }
+                    state.lastWord = nil
+                    state.annotationPending = false
+                }
+                state.parenDepth += 1
+                return
+            }
+
+            if symbol == FC.rightParen, state.parenDepth > 0 {
+                state.parenDepth -= 1
+                return
+            }
+
+            // C23の属性指定および配列の括弧。後続する属性は候補を消さない。
+            if symbol == FC.leftBracket {
+                if state.atTopLevel { state.lastWord = nil }
+                state.bracketDepth += 1
+                return
+            }
+
+            if symbol == FC.rightBracket, state.bracketDepth > 0 {
+                state.bracketDepth -= 1
+                return
+            }
+
+            guard state.atTopLevel else { return }
+
+            if symbol == FC.semicolon || symbol == FC.rightBrace {
+                state.resetDeclaration()
+                return
+            }
+            if symbol == FC.equals || symbol == FC.comma {
+                state.inInitializer = true
+            }
+            if state.inInitializer {
+                state.lastWord = nil
+                state.candidate = nil
+                state.annotationPending = false
+                return
+            }
+
+            if token == .word, let name = storage.stringIfValid(in: range) {
+                if Self._annotationNames.contains(name) {
+                    // GCC/Clang等の属性・asm指定の括弧は関数の引数とみなさない。
+                    state.lastWord = nil
+                    state.annotationPending = true
+                } else {
+                    state.candidate = nil
+                    state.lastWord = Self._reservedNames.contains(name) ? nil : range
+                    state.annotationPending = false
+                }
+            } else {
+                state.lastWord = nil
+                state.candidate = nil
+                state.annotationPending = false
+            }
+        }
+
+        // 着色と同じ字句走査を用いる。コメント・指令の内部は構造解析しない。
+        let lexical = state.lexical
+        let endState = parseLine(lineRange, startState: lexical, structureEmit: consume, emit: nil)
+        state.lexical = endState
     }
 
     // MARK: - 字句走査
 
     private func parseLine(_ lineRange: Range<Int>, startState: KEndState,
+                           structureEmit: (Range<Int>, KStructureToken) -> Void = { _, _ in },
                            emit: ((Range<Int>, KFunctionalColor) -> Void)?) -> KEndState {
         let physicalEnd = lineRange.upperBound
         // Cでは物理行末のバックスラッシュとLFが取り除かれる。
@@ -102,6 +325,10 @@ final class KSyntaxParserC: KSyntaxParser {
         let end = spliced ? physicalEnd - 1 : physicalEnd
         var i = lineRange.lowerBound
         var state = startState
+
+        func structure(_ range: Range<Int>, _ token: KStructureToken) {
+            if state.position == .code { structureEmit(range, token) }
+        }
 
         func finishLine() -> KEndState {
             // ブロックコメント中の改行も論理行を区切らない。
@@ -236,6 +463,7 @@ final class KSyntaxParserC: KSyntaxParser {
             if let byte, byte == FC.doubleQuote || byte == FC.singleQuote {
                 i = scanQuoted(from: i + 1, quote: byte)
                 emit?(start..<i, .string)
+                structure(start..<i, .literal)
                 continue
             }
 
@@ -243,6 +471,7 @@ final class KSyntaxParserC: KSyntaxParser {
                 || (byte == FC.period && i + 1 < end && storage.ascii(at: i + 1)?.isAsciiDigit == true) {
                 i = scanNumber(from: i, to: end)
                 emit?(start..<i, .number)
+                structure(start..<i, .literal)
                 continue
             }
 
@@ -263,6 +492,7 @@ final class KSyntaxParserC: KSyntaxParser {
                     if isLiteralPrefix {
                         i = scanQuoted(from: i + 1, quote: quote)
                         emit?(start..<i, .string)
+                        structure(start..<i, .literal)
                         continue
                     }
                 }
@@ -271,10 +501,12 @@ final class KSyntaxParserC: KSyntaxParser {
                 if let emit, matches(words: _keywordStrings, in: wordRange) {
                     emit(wordRange, .keyword)
                 }
+                structure(wordRange, .word)
                 continue
             }
 
             i += 1
+            structure(start..<i, .symbol)
         }
 
         return finishLine()
