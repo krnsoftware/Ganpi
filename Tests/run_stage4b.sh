@@ -28,3 +28,11 @@ xcrun swiftc -O -swift-version 5 \
     Ganpi/TextView/Undo/KUndoManager.swift Ganpi/TextView/Undo/KBlobRef.swift \
     Tests/test_indexed_undo.swift "$tmp"/*.o -o "$tmp/test_indexed_undo"
 "$tmp/test_indexed_undo"
+
+xcrun swiftc -O -swift-version 5 \
+    -import-objc-header Ganpi/Libraries/Ganpi-Bridging-Header.h \
+    Ganpi/Libraries/KIndexedString.swift \
+    Ganpi/Utilities/UInt8.swift Ganpi/Utilities/KFuncChar.swift \
+    Ganpi/TextView/Parser/SyntaxParsers/KSyntaxParserC.swift \
+    Tests/test_indexed_c_parser.swift "$tmp"/*.o -o "$tmp/test_indexed_c_parser"
+"$tmp/test_indexed_c_parser"
