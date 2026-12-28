@@ -266,7 +266,10 @@ struct KIndexedCParserTests {
             _ = parser.attributes(in: storage.lineRange(atLineIndex: last), tabWidth: 4)
             let fresh = KSyntaxParserC(storage: storage)
             check(spans(parser) == spans(fresh), "Cached lexical state after edit")
-            check(parser.outline(in: nil).map { $0.nameRange } == fresh.outline(in: nil).map { $0.nameRange },
+            let cachedItems = parser.outline(in: nil)
+            let freshItems = fresh.outline(in: nil)
+            check(cachedItems.map { $0.nameRange } == freshItems.map { $0.nameRange } &&
+                  cachedItems.map { $0.kind } == freshItems.map { $0.kind },
                   "Cached outline after edit")
             let caret = next(storage.count + 1)
             let cached = parser.currentContext(at: caret)
@@ -276,8 +279,11 @@ struct KIndexedCParserTests {
         }
     }
 
-    static func names(_ parser: KSyntaxParser, in range: Range<Int>? = nil) -> [String] {
-        parser.outline(in: range).map { parser.storage.string(in: $0.nameRange) }
+    static func names(_ parser: KSyntaxParser, in range: Range<Int>? = nil,
+                      kind: KOutlineItem.Kind? = nil) -> [String] {
+        parser.outline(in: range).filter { item in
+            kind.map { item.kind == $0 } ?? true
+        }.map { parser.storage.string(in: $0.nameRange) }
     }
 
     static func locate(_ text: String, in storage: KTextStorageReadable) -> Range<Int> {
@@ -333,9 +339,9 @@ struct KIndexedCParserTests {
         checkContext(parser, at: "inner_annotated", name: "annotated()")
         checkContext(parser, at: "inner_last", name: "last()")
         check(parser.currentContext(at: storage.count).inner == "last()", "Unfinished function at EOF")
-        check(names(parser) == ["first", "second", "third", "annotated", "FILE", "last"],
+        check(names(parser, kind: .method) == ["first", "second", "third", "annotated", "FILE", "last"],
               "Function definitions only; not declarations, macros or initializers")
-        let items = parser.outline(in: nil)
+        let items = parser.outline(in: nil).filter { $0.kind == .method }
         check(items.allSatisfy { $0.kind == .method && $0.level == 0 && !$0.isSingleton },
               "Top-level function outline items")
         check(names(parser, in: items[1].nameRange) == ["second"], "Range-filtered outline")
@@ -393,12 +399,99 @@ struct KIndexedCParserTests {
               "Context ends after closing brace")
     }
 
+    static func typeTests() {
+        let source = [
+            "struct Forward;",
+            "union ForwardUnion;",
+            "enum ForwardEnum;",
+            "struct Named { int x; };",
+            "union U { int x; double y; };",
+            "enum E { A, B };",
+            "typedef struct Tag { int x; } Alias;",
+            "typedef struct Same { int x; } Same, *SamePtr;",
+            "typedef struct { int x; } Anonymous;",
+            "typedef struct Opaque Opaque;",
+            "typedef unsigned long UInt, *UIntPtr, UIntArray[4];",
+            "typedef UInt Next;",
+            "typedef void (*Callback)(int, int);",
+            "typedef int Func(int);",
+            "typedef int (*Handlers[3])(int);",
+            "typedef const UInt *const ConstPtr;",
+            "typedef _Atomic(int) AtomicInt;",
+            "typedef typeof(1) ExprType;",
+            "struct __attribute__((packed)) Packed { int x; };",
+            "struct [[deprecated]] Attributed { int x; };",
+            "enum Fixed : unsigned char { C };",
+            "typedef enum : unsigned int { D } EnumAlias;",
+            "typedef int Annotated __attribute__((aligned(8))), *Another;",
+            "#ifdef __cplusplus",
+            "extern \"C\" {",
+            "#endif",
+            "typedef struct { int y; } Wrapped;",
+            "int wrapped_func(void) { /* inside_wrapped */ return 0; }",
+            "#ifdef __cplusplus",
+            "}",
+            "#endif",
+            "int outside(void) { struct Local { int x; }; typedef int LocalAlias; return 0; }"
+        ].joined(separator: "\n")
+        let storage = KTextStorage(source)
+        let parser = KSyntaxParserC(storage: storage)
+        let expected = [
+            "Named", "U", "E", "Tag", "Alias", "Same", "SamePtr", "Anonymous",
+            "Opaque", "UInt", "UIntPtr", "UIntArray", "Next", "Callback", "Func",
+            "Handlers", "ConstPtr", "AtomicInt", "ExprType", "Packed", "Attributed",
+            "Fixed", "EnumAlias", "Annotated", "Another", "Wrapped"
+        ]
+        check(names(parser, kind: .class) == expected, "Types and typedef declarators")
+        check(names(parser, kind: .method) == ["wrapped_func", "outside"], "Functions in C linkage block")
+        let items = parser.outline(in: nil).filter { $0.kind == .class }
+        check(items.allSatisfy { $0.level == 0 && !$0.isSingleton }, "Top-level type outline items")
+        checkContext(parser, at: "int x;", name: nil)
+        checkContext(parser, at: "inside_wrapped", name: "wrapped_func()")
+        checkContext(parser, at: "struct Local", name: "outside()")
+        check(names(parser, in: locate("Anonymous", in: storage)) == ["Anonymous"], "Range-filtered typedef")
+
+        // 実際のlibkindstringのヘッダでもC++用リンケージ指定を透過する。
+        let header = try! String(contentsOfFile: "Ganpi/Libraries/libkindstring/include/kindstring.h",
+                                 encoding: .utf8)
+        let headerParser = KSyntaxParserC(storage: KTextStorage(header))
+        check(names(headerParser, kind: .class) == [
+            "kindstring", "kindstring_range", "kindstring_utf8", "kindstring_utf8_buffer",
+            "kindstring_status", "kindstring_direction", "kindstring_edit_result", "kindstring_scan_result"
+        ], "libkindstring header types")
+        check(names(headerParser, kind: .method).isEmpty, "libkindstring prototypes are not definitions")
+    }
+
+    static func typeCacheTests() {
+        // タグと別名を別々のキャッシュ区画に置く。
+        let lines = ["typedef struct Same {"] +
+            Array(repeating: "    // filler", count: 130) +
+            ["    int member;", "} Same, *Other;", "int f(void) { /* body_f */ return 0; }"]
+        let storage = KTextStorage(lines.joined(separator: "\n"))
+        let parser = KSyntaxParserC(storage: storage)
+        check(names(parser, kind: .class) == ["Same", "Other"], "Deduplicate tag and alias across blocks")
+        checkContext(parser, at: "body_f", name: "f()")
+
+        let alias = locate("Same,", in: storage)
+        let edit = storage.replace(in: alias.lowerBound..<(alias.upperBound - 1), with: "Alias")
+        parser.noteEdit(oldRange: edit.oldRange, newCount: edit.newRange.count)
+        check(names(parser, kind: .class) == ["Same", "Alias", "Other"], "Rename alias in later block")
+
+        let tag = storage.replace(in: locate("Same", in: storage), with: "Different")
+        parser.noteEdit(oldRange: tag.oldRange, newCount: tag.newRange.count)
+        check(names(parser, kind: .class) == ["Different", "Alias", "Other"], "Rename tag in earlier block")
+        check(names(parser) == names(KSyntaxParserC(storage: storage)), "Type outline agrees with fresh parser")
+        checkContext(parser, at: "body_f", name: "f()")
+    }
+
     static func main() {
         ordinaryTests()
         lineContinuationTests()
         editingTests()
         functionTests()
         functionCacheTests()
+        typeTests()
+        typeCacheTests()
         print("All indexed C parser tests passed. (\(checks) checks)")
     }
 }
