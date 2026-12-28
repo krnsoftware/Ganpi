@@ -30,11 +30,11 @@ enum KUndoPayload: CustomStringConvertible {
         }
     }
 
-    // 必要時に String を取り出す（blob はマップ読み）
-    func resolvedString(using store: KBlobStore) -> String {
+    // 必要時に String を取り出す（blob はマップ読み、読み込み失敗時はnil）
+    func resolvedString(using store: KBlobStore) -> String? {
         switch self {
         case .inline(let s): return s
-        case .blob(let ref): return store.readString(ref: ref) ?? ""
+        case .blob(let ref): return store.readString(ref: ref)
         }
     }
 }
@@ -198,8 +198,8 @@ final class KUndoManager {
         // String.countからの再計算は行わない。
         for i in group.units.indices.reversed() {
             let unit = group.units[i]
-            let oldStr = unit.oldPayload.resolvedString(using: _blobStore)
-            guard storage.replaceString(in: unit.newRange, with: oldStr, origin: origin) else {
+            guard let oldStr = unit.oldPayload.resolvedString(using: _blobStore),
+                  storage.replaceString(in: unit.newRange, with: oldStr, origin: origin) else {
                 // 一部だけ成功した場合も履歴を実際の文書の状態に合わせる。
                 let applied = KUndoGroup()
                 applied.units = Array(group.units[(i + 1)...])
@@ -235,8 +235,8 @@ final class KUndoManager {
         // やり直しは記録順で適用
         for i in group.units.indices {
             let unit = group.units[i]
-            let newStr = unit.newPayload.resolvedString(using: _blobStore)
-            guard storage.replaceString(in: unit.oldRange, with: newStr, origin: origin) else {
+            guard let newStr = unit.newPayload.resolvedString(using: _blobStore),
+                  storage.replaceString(in: unit.oldRange, with: newStr, origin: origin) else {
                 let applied = KUndoGroup()
                 applied.units = Array(group.units[..<i])
                 group.units.removeSubrange(0..<i)

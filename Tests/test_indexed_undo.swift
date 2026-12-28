@@ -182,6 +182,108 @@ struct KIndexedUndoTests {
         return 13
     }
 
+    // 同じ親ディレクトリを指定しても、各文書のBlobは独立する。
+    static func testBlobIsolation(directory: URL) throws -> Int {
+        let fm = FileManager.default
+        let parent = directory.appendingPathComponent("isolation", isDirectory: true)
+        let original = String(repeating: "日", count: 4000)
+        let replacement = String(repeating: "a", count: 10000)
+        let first = try KTextStorage(original, directory: parent)
+        check(first.replaceString(in: 0..<first.count, with: replacement), "First document edit")
+        first.undoManager.flushGrouping()
+
+        let firstDirectories = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        check(firstDirectories.count == 1, "First document has its own directory")
+        let firstDirectory = firstDirectories[0]
+
+        let secondDirectory: URL
+        do {
+            let second = try KTextStorage("", directory: parent)
+            check(second.replaceString(in: 0..<0, with: original), "Open second document")
+            let directories = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+            check(directories.count == 2, "Separate document directories")
+            guard let other = directories.first(where: { $0.path != firstDirectory.path }) else {
+                fatalError("Missing second document directory")
+            }
+            secondDirectory = other
+
+            second.undoManager.resetUndoHistory()
+            let secondFiles = try fm.contentsOfDirectory(at: secondDirectory, includingPropertiesForKeys: nil)
+            check(secondFiles.isEmpty, "Second document clears only its own blobs")
+            let firstFiles = try fm.contentsOfDirectory(at: firstDirectory, includingPropertiesForKeys: nil)
+            check(firstFiles.count == 2, "First document blobs survive second document reset")
+
+            check(first.undoManager.undo(), "Undo first document after second document reset")
+            let undone = try first.string()
+            check(undone.utf8.elementsEqual(original.utf8), "First document restored")
+            check(first.undoManager.redo(), "Redo first document after second document reset")
+            let redone = try first.string()
+            check(redone.utf8.elementsEqual(replacement.utf8), "First document redone")
+
+            // リセットした後も同じストアを再利用できること。
+            check(second.replaceString(in: 0..<second.count, with: replacement), "Second document edit after reset")
+            let newFiles = try fm.contentsOfDirectory(at: secondDirectory, includingPropertiesForKeys: nil)
+            check(newFiles.count == 2, "Second document can create blobs after reset")
+        }
+
+        // 文書の解放で削除されるのは自身のディレクトリだけ。
+        check(!fm.fileExists(atPath: secondDirectory.path), "Released document directory removed")
+        check(fm.fileExists(atPath: firstDirectory.path), "Other document directory survives release")
+        check(first.undoManager.undo(), "Undo first document after second document release")
+        let restored = try first.string()
+        check(restored.utf8.elementsEqual(original.utf8), "Other document text restored after release")
+        first.undoManager.resetUndoHistory()
+        let remaining = try fm.contentsOfDirectory(at: firstDirectory, includingPropertiesForKeys: nil)
+        check(remaining.isEmpty, "First document can clear its own blobs")
+        return 17
+    }
+
+    // Blobの読み込み失敗は空文字列への置換ではなく、失敗として扱う。
+    static func testMissingBlob(directory: URL) throws -> Int {
+        let fm = FileManager.default
+        let parent = directory.appendingPathComponent("missing", isDirectory: true)
+        let original = String(repeating: "日", count: 4000)
+        let replacement = String(repeating: "a", count: 10000)
+        let oldData = Data(original.utf8)
+        let newData = Data(replacement.utf8)
+        let storage = try KTextStorage(original, directory: parent)
+        check(storage.replaceString(in: 0..<storage.count, with: replacement), "Large replacement")
+        storage.undoManager.flushGrouping()
+
+        let directories = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        check(directories.count == 1, "Blob directory exists")
+        let files = try fm.contentsOfDirectory(at: directories[0], includingPropertiesForKeys: nil)
+        check(files.count == 2, "Both payloads are offloaded")
+        guard let oldBlob = try files.first(where: { try Data(contentsOf: $0) == oldData }),
+              let newBlob = try files.first(where: { try Data(contentsOf: $0) == newData }) else {
+            fatalError("Missing expected blob payload")
+        }
+
+        try fm.removeItem(at: oldBlob)
+        check(!storage.undoManager.undo(), "Undo fails if its blob is missing")
+        let afterFailedUndo = try storage.string()
+        check(afterFailedUndo.utf8.elementsEqual(replacement.utf8), "Missing undo blob preserves text")
+        check(storage.undoManager.canUndo() && !storage.undoManager.canRedo(), "Missing undo blob preserves history")
+
+        try oldData.write(to: oldBlob)
+        check(storage.undoManager.undo(), "Undo is retryable after restoring blob")
+        let undone = try storage.string()
+        check(undone.utf8.elementsEqual(original.utf8), "Undo restores original bytes")
+
+        try fm.removeItem(at: newBlob)
+        check(!storage.undoManager.redo(), "Redo fails if its blob is missing")
+        let afterFailedRedo = try storage.string()
+        check(afterFailedRedo.utf8.elementsEqual(original.utf8), "Missing redo blob preserves text")
+        check(!storage.undoManager.canUndo() && storage.undoManager.canRedo(), "Missing redo blob preserves history")
+
+        try newData.write(to: newBlob)
+        check(storage.undoManager.redo(), "Redo is retryable after restoring blob")
+        let redone = try storage.string()
+        check(redone.utf8.elementsEqual(replacement.utf8), "Redo restores replacement bytes")
+        storage.undoManager.resetUndoHistory()
+        return 13
+    }
+
     static func main() throws {
         // 実アプリのUndoキャッシュは絶対に使用しない。
         let directory = FileManager.default.temporaryDirectory
@@ -224,6 +326,8 @@ struct KIndexedUndoTests {
         checks += try sequence(directory: directory)
         checks += try testFailedEdit(directory: directory)
         checks += try testNoOp(directory: directory)
-        print("All Stage 6c indexed undo tests passed. (\(checks) checks)")
+        checks += try testBlobIsolation(directory: directory)
+        checks += try testMissingBlob(directory: directory)
+        print("All indexed undo tests passed. (\(checks) checks)")
     }
 }

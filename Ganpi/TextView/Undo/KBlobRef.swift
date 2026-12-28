@@ -19,18 +19,25 @@ struct KBlobRef: Hashable {
 
 final class KBlobStore {
 
-    // 基本は ~/Library/Caches/GanpiUndo/
+    // 基本は ~/Library/Caches/GanpiUndo/<UUID>/（インスタンスごとに独立）
     private let _baseURL: URL
     private let _fm = FileManager.default
 
     init(baseURL: URL? = nil) {
+        let parentURL: URL
         if let u = baseURL {
-            _baseURL = u
+            parentURL = u
         } else {
             let caches = _fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            _baseURL = caches.appendingPathComponent("GanpiUndo", isDirectory: true)
+            parentURL = caches.appendingPathComponent("GanpiUndo", isDirectory: true)
         }
+        _baseURL = parentURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? _fm.createDirectory(at: _baseURL, withIntermediateDirectories: true, attributes: nil)
+    }
+
+    deinit {
+        // 他のインスタンスのキャッシュには触れない。
+        try? _fm.removeItem(at: _baseURL)
     }
 
     // 文字列をUTF-8として保存し、その参照を返す
