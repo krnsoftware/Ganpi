@@ -330,6 +330,9 @@ class KLine: CustomStringConvertible {
 // MARK: - KFakeLine
 
 final class KFakeLine : KLine {
+    // IMEの下線。値は細線ならtrue、太線ならfalse。通常の下線属性とは分離する。
+    fileprivate static let _imeUnderlineAttribute = NSAttributedString.Key("GanpiIMEUnderline")
+
     private let _ctLine: CTLine
     private let _attributedString: NSAttributedString
     
@@ -409,9 +412,35 @@ final class KFakeLine : KLine {
                 i += 1
             }
         }
+
+        drawIMEUnderlines(in: context, originX: point.x, baselineY: lineOriginY,
+                          font: textStorageRef.baseFont)
     }
 
-    
+    // 下線の位置・厚さは実際の字形や代替フォントではなく基本フォントに揃える。
+    private func drawIMEUnderlines(in context: CGContext, originX: CGFloat,
+                                   baselineY: CGFloat, font: NSFont) {
+        let fullRange = NSRange(location: 0, length: _attributedString.length)
+        guard fullRange.length > 0 else { return }
+
+        let thinHeight = max(1.0, font.underlineThickness)
+        let top = baselineY + min(-1.0, font.underlinePosition)
+        let strongColor = NSColor.controlAccentColor
+        let normalColor = strongColor.withAlphaComponent(0.65)
+
+        _attributedString.enumerateAttribute(Self._imeUnderlineAttribute, in: fullRange, options: []) { value, range, _ in
+            guard let number = value as? NSNumber else { return }
+            let isThin = number.boolValue
+            let x0 = originX + self.offset(atUTF16: range.location)
+            let x1 = originX + self.offset(atUTF16: NSMaxRange(range))
+            let height = isThin ? thinHeight : thinHeight * 2
+            context.setFillColor((isThin ? normalColor : strongColor).cgColor)
+            // 太さが変わっても上辺は移動させない。
+            context.fill(CGRect(x: min(x0, x1), y: top - height,
+                                width: abs(x1 - x0), height: height))
+        }
+    }
+
     
     init(attributedString: NSAttributedString, hardLineIndex: Int, softLineIndex: Int, wordWrapOffset: CGFloat, layoutManager: KLayoutManager, textStorageRef: KTextStorageReadable) {
         _ctLine = CTLineCreateWithAttributedString(attributedString)
@@ -568,9 +597,6 @@ final class KLines: CustomStringConvertible {
         let inheritedColor = inheritedForegroundColorBeforeInsertion(replacementRange: replacementRange)
         muAttrString.addAttribute(.foregroundColor, value: inheritedColor, range: NSRange(location: 0, length: muAttrString.length))
 
-        let strongColor = NSColor.controlAccentColor
-        let normalColor = NSColor.controlAccentColor.withAlphaComponent(0.65)
-
         let fullRange = NSRange(location: 0, length: muAttrString.length)
         
         guard let textStorageRef = _textStorageRef else {
@@ -587,39 +613,23 @@ final class KLines: CustomStringConvertible {
 
         muAttrString.removeAttribute(.paragraphStyle, range: fullRange)
 
-        // thick は single|thick（thick単体だと太くならないnケースがある）
-        let thickValue = NSUnderlineStyle.single.union(.thick).rawValue
-        let thinValue  = NSUnderlineStyle.single.rawValue
-
-        // 1st pass: underlineStyle=2 が存在するか
+        // 文節の強調方法は従来と同じ。Core Textの下線は使わず、
+        // FakeLineで描画するための属性に変換する。
         var hasStyle2 = false
-        muAttrString.enumerateAttributes(in: fullRange, options: []) { attrs, _, stop in
-            if let n = (attrs[.underlineStyle] as? NSNumber)?.intValue, n == 2 {
+        attrString.enumerateAttribute(.underlineStyle, in: fullRange, options: []) { value, _, stop in
+            if (value as? NSNumber)?.intValue == 2 {
                 hasStyle2 = true
                 stop.pointee = true
             }
         }
 
-        // 2nd pass: ルール適用
-        // - no.無し → thick
-        // - 2がある時だけ: 1=thin, 2=thick
-        // - 2が無い時: 1もthick
-        muAttrString.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
-            let n = (attrs[.underlineStyle] as? NSNumber)?.intValue ?? 0
-
-            let isThin: Bool
-            if hasStyle2 {
-                isThin = (n == 1)
-            } else {
-                isThin = false
-            }
-
-            let styleValue = isThin ? thinValue : thickValue
-            let colorValue = isThin ? normalColor : strongColor
-
-            muAttrString.addAttribute(.underlineStyle, value: styleValue, range: range)
-            muAttrString.addAttribute(.underlineColor, value: colorValue, range: range)
+        attrString.enumerateAttribute(.underlineStyle, in: fullRange, options: []) { value, range, _ in
+            let isThin = hasStyle2 && (value as? NSNumber)?.intValue == 1
+            muAttrString.addAttribute(KFakeLine._imeUnderlineAttribute,
+                                      value: NSNumber(value: isThin), range: range)
         }
+        muAttrString.removeAttribute(.underlineStyle, range: fullRange)
+        muAttrString.removeAttribute(.underlineColor, range: fullRange)
 
         return makeFakeLineLayout(replacementRange: replacementRange, insertedAttrString: muAttrString)
     }
