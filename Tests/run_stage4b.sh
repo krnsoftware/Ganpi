@@ -36,3 +36,11 @@ xcrun swiftc -O -swift-version 5 \
     Ganpi/TextView/Parser/SyntaxParsers/KSyntaxParserC.swift \
     Tests/test_indexed_c_parser.swift "$tmp"/*.o -o "$tmp/test_indexed_c_parser"
 "$tmp/test_indexed_c_parser"
+
+xcrun swiftc -O -swift-version 5 \
+    -import-objc-header Ganpi/Libraries/Ganpi-Bridging-Header.h \
+    Ganpi/Libraries/KIndexedString.swift \
+    Ganpi/Utilities/UInt8.swift Ganpi/Utilities/KFuncChar.swift \
+    Ganpi/TextView/Parser/SyntaxParsers/KSyntaxParserSh.swift \
+    Tests/test_indexed_sh_parser.swift "$tmp"/*.o -o "$tmp/test_indexed_sh_parser"
+"$tmp/test_indexed_sh_parser"
