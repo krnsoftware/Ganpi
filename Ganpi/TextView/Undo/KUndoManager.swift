@@ -6,8 +6,7 @@
 //  Revised by Sebastian for robust/efficient Undo (String+MMAP offload)
 //
 
-import AppKit
-import QuartzCore // CACurrentMediaTime
+import Foundation
 
 // MARK: - 文字列ペイロード（通常は inline、巨大時はファイルオフロード）
 enum KUndoPayload: CustomStringConvertible {
@@ -45,7 +44,7 @@ struct KUndoUnit: CustomStringConvertible {
     let newRange: Range<Int>       // 編集後の実際の範囲
     let oldPayload: KUndoPayload
     let newPayload: KUndoPayload
-    let timeStamp: CFTimeInterval  // グルーピングのための時刻
+    let timeStamp: TimeInterval  // グルーピングのための時刻
 
     var description: String {
         "KUndoUnit{ oldRange:\(oldRange), newRange:\(newRange), old:\(oldPayload), new:\(newPayload), t:\(timeStamp) }"
@@ -79,7 +78,7 @@ final class KUndoManager {
 
     // 進行中のグルーピング
     private var _pendingGroup: KUndoGroup?
-    private var _lastGroupTime: CFTimeInterval?
+    private var _lastGroupTime: TimeInterval?
 
     // 実行状態
     private var _isPerformingUndoRedo: Bool = false
@@ -88,7 +87,7 @@ final class KUndoManager {
     private let _blobStore: KBlobStore
 
     // 設定
-    private let _groupingThreshold: CFTimeInterval = 0.30     // 0.2〜0.3s 推奨
+    private let _groupingThreshold: TimeInterval = 0.30     // 0.2〜0.3s 推奨
     private let _inlineThresholdBytes: Int = 8 * 1024         // 8KB超はblob化
     private var _byteLimit: Int                               // 総量上限（B）
     private var _currentBytes: Int = 0                        // 現在の累積B
@@ -124,7 +123,7 @@ final class KUndoManager {
         }
 
         // ペイロードの格納方針を決める（大差分はblob）
-        let now = CACurrentMediaTime()
+        let now = ProcessInfo.processInfo.systemUptime
         let oldPayload = makePayload(from: oldString)
         let newPayload = makePayload(from: newString)
 
@@ -178,14 +177,12 @@ final class KUndoManager {
     @discardableResult
     func undo(origin: ObjectIdentifier? = nil) -> Bool {
         guard let storage = _storage else {
-            NSSound.beep()
             return false
         }
 
         // 未確定グループも対象に含める（確定してから扱う）
         finalizePendingGroupIfNeeded()
         guard !_undoStack.isEmpty else {
-            NSSound.beep()
             return false
         }
 
@@ -219,11 +216,9 @@ final class KUndoManager {
     @discardableResult
     func redo(origin: ObjectIdentifier? = nil) -> Bool {
         guard let storage = _storage else {
-            NSSound.beep()
             return false
         }
         guard !_redoStack.isEmpty else {
-            NSSound.beep()
             return false
         }
 
@@ -252,7 +247,7 @@ final class KUndoManager {
 
     // MARK: - 内部：グルーピング
 
-    private func currentOrNewGroup(now: CFTimeInterval) -> KUndoGroup {
+    private func currentOrNewGroup(now: TimeInterval) -> KUndoGroup {
         if let t = _lastGroupTime, let g = _pendingGroup, now - t < _groupingThreshold {
             // 同一グループ継続
             _lastGroupTime = now

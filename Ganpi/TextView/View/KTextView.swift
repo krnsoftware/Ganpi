@@ -4169,7 +4169,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard buffer.isInCycle, let selection = _yankSelection else { NSSound.beep(); return }
         _isApplyingYank = true
         defer { _isApplyingYank = false }
-        guard textStorage.undo(origin: ObjectIdentifier(self)) else { buffer.endCycle(); _yankSelection = nil; return }
+        guard textStorage.undo(origin: ObjectIdentifier(self)) else {
+            buffer.endCycle()
+            _yankSelection = nil
+            NSSound.beep()
+            return
+        }
         buffer.pop()
         guard replaceText(in: selection, with: buffer.currentBuffer) != nil else {
             buffer.endCycle()
@@ -4189,7 +4194,12 @@ final class KTextView: NSView, NSTextInputClient, NSDraggingSource, NSUserInterf
         guard buffer.isInCycle, let selection = _yankSelection else { NSSound.beep(); return }
         _isApplyingYank = true
         defer { _isApplyingYank = false }
-        guard textStorage.undo(origin: ObjectIdentifier(self)) else { buffer.endCycle(); _yankSelection = nil; return }
+        guard textStorage.undo(origin: ObjectIdentifier(self)) else {
+            buffer.endCycle()
+            _yankSelection = nil
+            NSSound.beep()
+            return
+        }
         buffer.popReverse()
         guard replaceText(in: selection, with: buffer.currentBuffer) != nil else {
             buffer.endCycle()

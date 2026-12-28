@@ -219,11 +219,11 @@ extension KTextView {
     // MARK: - Undo actions
     
     @IBAction func undo(_ sender: Any?) {
-        textStorage.undo(origin: ObjectIdentifier(self))
+        if !textStorage.undo(origin: ObjectIdentifier(self)) { NSSound.beep() }
     }
     
     @IBAction func redo(_ sender: Any?) {
-        textStorage.redo(origin: ObjectIdentifier(self))
+        if !textStorage.redo(origin: ObjectIdentifier(self)) { NSSound.beep() }
     }
     
     
