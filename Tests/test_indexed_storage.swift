@@ -2,6 +2,7 @@
 // UI全体や構文パーサーの代わりに最小限のスタブをリンクする。
 // 実際の文字列取得、走査、通知、行インデックス、Undo、属性付与を試験する。
 import Cocoa
+import CoreText
 
 func log(_ message: String, from: Any? = nil) {}
 
@@ -42,8 +43,11 @@ final class KInvisibleCharacters {
 
 final class KPreference {
     enum FontKey { case parserFont }
+    enum StringKey { case parserFontCascade }
     static let shared = KPreference()
+    var fontCascade = "?"
     func font(_ key: FontKey) -> NSFont { .monospacedSystemFont(ofSize: 12, weight: .regular) }
+    func string(_ key: StringKey) -> String { fontCascade }
 }
 
 final class Observer {
@@ -518,12 +522,79 @@ struct KIndexedStorageTests {
         try verify(storage, source: "A😀仮e\u{301}Z")
     }
 
+    // 主フォント変更・サイズ変更・設定再読込を通じてカスケードを検証する。
+    static func testFontCascade() {
+        let prefs = KPreference.shared
+        defer { prefs.fontCascade = "?" }
+        let storage = KTextStorage()
+        let original = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+
+        func cascadeNames(_ font: NSFont) -> [String] {
+            let value = CTFontCopyAttribute(font as CTFont, kCTFontCascadeListAttribute)
+            let descriptors = value as? [CTFontDescriptor] ?? []
+            return descriptors.compactMap {
+                CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String
+            }
+        }
+
+        for setting in ["?", "", "Ganpi-Nonexistent-Fallback-Font"] {
+            prefs.fontCascade = setting
+            storage.baseFont = original
+            check(storage.baseFont === original, "Unconfigured or invalid cascade preserves primary font")
+        }
+
+        guard let fallback = NSFont(name: "HiraginoSans-W3", size: 14) else {
+            print("Font cascade test skipped: HiraginoSans-W3 unavailable.")
+            return
+        }
+
+        let name = fallback.fontName
+        prefs.fontCascade = "Ganpi-Nonexistent-Fallback-Font, \(name), \(name)"
+        storage.baseFont = original
+        check(storage.baseFont.fontName == original.fontName, "Cascade preserves primary font face")
+        check(cascadeNames(storage.baseFont) == [name], "Cascade skips invalid and duplicate names")
+
+        // 本文と無着色の計測用属性文字列の双方に同じカスケードを反映する。
+        storage.string = "A日本語B"
+        for withoutColors in [false, true] {
+            let attributed = storage.attributedString(for: 0..<storage.count,
+                                                      withoutColors: withoutColors)!
+            let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as! NSFont
+            check(cascadeNames(font) == [name], "Text attributes retain the cascade")
+        }
+
+        storage.fontSize = 18
+        check(storage.fontSize == 18, "Font size changes")
+        check(cascadeNames(storage.baseFont) == [name], "Font size change reapplies cascade")
+
+        if let another = NSFont(name: "Menlo-Regular", size: 18) {
+            // 優先候補の順序を保ち、主フォントと重なる候補を除外する。
+            prefs.fontCascade = "\(name), \(another.fontName)"
+            storage.baseFont = original
+            check(cascadeNames(storage.baseFont) == [name, another.fontName],
+                  "Multiple fallback fonts preserve input order")
+            storage.baseFont = another
+            check(storage.baseFont.fontName == another.fontName, "Primary font change")
+            check(cascadeNames(storage.baseFont) == [name], "Primary font change reapplies cascade")
+        }
+
+        prefs.fontCascade = name
+        storage.loadPreferences()
+        check(cascadeNames(storage.baseFont) == [name], "Preference reload reapplies cascade")
+
+        prefs.fontCascade = "?"
+        storage.loadPreferences()
+        check(cascadeNames(storage.baseFont) == cascadeNames(prefs.font(.parserFont)),
+              "Preference reload clears custom cascade")
+    }
+
     static func main() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "Ganpi-stage4b-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let delegate = AppDelegate()
         NSApplication.shared.delegate = delegate
+        testFontCascade()
         let storage = KTextStorage(undoBlobDirectory: directory)
         let observer = Observer()
         storage.addObserver(observer) { [weak observer] note in

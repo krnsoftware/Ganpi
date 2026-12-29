@@ -138,7 +138,8 @@ struct KPrefSchema {
         // parser.base font
         // -----------------------------
         "parser.base.font.family"               : .init(type: .string),
-        "parser.base.font.size"                 : .init(type: .float)
+        "parser.base.font.size"                 : .init(type: .float),
+        "parser.base.font.cascade"              : .init(type: .string)
         // parserFont（抽象キー）は rawKey がないので schema 不要
     ]
 }

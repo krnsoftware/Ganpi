@@ -406,7 +406,7 @@ final class KTextStorage: KTextStorageProtocol {
     var baseFont: NSFont {
         get { _baseFont }
         set {
-            _baseFont = newValue
+            _baseFont = fontWithCascade(newValue)
             resetCaches()
             notifyColoringChanged(in: 0..<count)
         }
@@ -415,9 +415,8 @@ final class KTextStorage: KTextStorageProtocol {
     var fontSize: CGFloat {
         get { _baseFont.pointSize }
         set {
-            _baseFont = _baseFont.withSize(newValue)
-            resetCaches()
-            notifyColoringChanged(in: 0..<count)
+            // withSize()ではカスケード属性が失われるため、baseFont経由で再設定する。
+            baseFont = _baseFont.withSize(newValue)
         }
     }
     
@@ -1037,6 +1036,36 @@ final class KTextStorage: KTextStorageProtocol {
         _observers = alive
     }
     
+    // 基本フォントに優先フォールバック候補を付加する。候補にない文字はCore Textに任せる。
+    private func fontWithCascade(_ font: NSFont) -> NSFont {
+        let setting = KPreference.shared.string(.parserFontCascade)
+        guard setting != "?" else { return font }
+
+        var descriptors: [NSFontDescriptor] = []
+        var seen: Set<String> = [font.fontName]
+
+        for part in setting.split(separator: ",") {
+            let name = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            guard let fallback = NSFont(name: name, size: font.pointSize) else {
+                log("Fallback font not found: \(name)", from: self)
+                continue
+            }
+            guard seen.insert(fallback.fontName).inserted else { continue }
+            // サイズを固定せず、実際のフォントのPostScript名のみを指定する。
+            descriptors.append(NSFontDescriptor(fontAttributes: [.name: fallback.fontName]))
+        }
+
+        guard !descriptors.isEmpty else { return font }
+        let descriptor = font.fontDescriptor.addingAttributes([.cascadeList: descriptors])
+        guard let result = NSFont(descriptor: descriptor, size: font.pointSize),
+              result.fontName == font.fontName else {
+            log("Could not apply the font cascade to \(font.fontName)", from: self)
+            return font
+        }
+        return result
+    }
+
     private func resetCaches() {
         _spaceAdvanceCache = nil
         _invisibleCharacters = nil

@@ -133,6 +133,7 @@ enum KPrefKey {
 
     case parserFontFamily
     case parserFontSize
+    case parserFontCascade
     case parserFont        // 抽象キー（rawKey: nil）
 
 
@@ -277,6 +278,8 @@ enum KPrefKey {
             return "parser.base.font.family"
         case .parserFontSize:
             return "parser.base.font.size"
+        case .parserFontCascade:
+            return "parser.base.font.cascade"
         case .parserFont:
             return nil
         }

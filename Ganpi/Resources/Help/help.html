@@ -667,7 +667,7 @@ keyには特殊キーを設定することができません。command:には<a 
 User Macro: Sample
 </p>
 <pre><code>
-moveToBeginningOfDocument, execute[{timeout:3} "sample.sh"], selectAll
+selectAll, execute[{source:file, timeout:3} "sort_unique.sh"]
 </code></pre>
 </div>
 
@@ -678,12 +678,12 @@ moveToBeginningOfDocument, execute[{timeout:3} "sample.sh"], selectAll
 <ul>
 <li>Selector Type<br />
 セレクター(起動するメソッドを指定するための識別子)を文字列で表現したもの。
-上記のサンプルで言えば、moveToBeginningOfDocumentなどがそれにあたります。<br />
+上記のサンプルで言えば、selectAllがそれにあたります。<br />
 記述にあたっては<a href="available_selectors.html">利用可能なセレクター</a>を参考にして下さい。<br />
 尚、セレクターの命名規則として、Lineは折り返しありの行の見た目の1行(ソフトウェアラップ行)、Paragraphは改行文字で区切られる論理行(ハードウェアラップ行)を示すと定められています。御注意を。</li>
 <li>Command Type<br />
 独自定義の命令文法を使用した命令文。<br />
-上記のサンプルで言えば、execute[{timeout:3} "sample.sh"] がそれにあたります。<br />
+上記のサンプルで言えば、execute[{source:file, timeout:3} "sort_unique.sh"] がそれにあたります。<br />
 key[{opt0:value, opt1:value...} C-String] 形式で記述されます。
 共通オプションは、
 <ul>
@@ -708,7 +708,8 @@ ex2: insert[{source: file, caret:select} "sample.txt"] - templateフォルダ内
 スクリプトを実行する。source=stringならワンライナーとして実行し、source=fileなら文字列で表されるファイルを実行する。ワンライナーは現在のところ与えられた文字列を「/bin/bash -c」で実行する構造となっており、実行環境は選択できない。 <br />
 ファイルは~/Library/Application Scripts/com.drycarbon.Ganpi/scripts/をベースとした相対指定(絶対パス・../による遡行禁止)で行う。<br />
 ex1: execute[&quot;ruby -ne &apos;print unless /sample/&apos;&quot;] - 選択範囲の文字列でsampleという字列を含まない行だけを抽出して選択部分を入れ替える。<br />
-ex2: execute[{source:file, timeout:3} "sample.sh"] - 3秒のタイムアウトを設定して、選択範囲の文字列を標準入力に渡してsample.shを実行し、標準出力を選択範囲に置き換えてキャレットを置換範囲の右端(文末側)に置く。</li>
+ex2: execute[{source:file, timeout:3} "sort_unique.sh"] - 3秒のタイムアウトを設定して、選択範囲の行を並べ替え、重複行を除去した結果で選択範囲を置き換える。<br />
+配布ファイルextrasのscripts/には、sort_unique.sh（行の並べ替え・重複除去）、add_quotes.sh（各行を二重引用符で囲む）、remove_blank_lines.sh（空行・空白だけの行の除去）が収録されている。使用するには、上記のscripts/ディレクトリにコピーする。</li>
 <li>tag<br />
 タグ形式のデータ挿入を実行する。<br />
 この形式は他の形式と異なり、4つの独自の項目を設定する。<br />
