@@ -449,6 +449,22 @@ parser.base.show.invisibles.tab : true
 <li>~/Library/Application Scripts/com.drycarbon.Ganpi/scripts/ : executeコマンド用スクリプト</li>
 </ul>
 
+<h4>フォントのフォールバック</h4>
+<p>
+基本フォントに含まれない文字の表示に使用するフォールバックフォントは、user.iniのparser.base.font.cascadeで指定できます。指定するフォントのPostScript名をカンマ区切りで優先順に記述して下さい。例えば、
+</p>
+<div class="example">
+<p class="example-title">
+user.ini
+</p>
+<pre><code>
+parser.base.font.cascade : HiraginoSans-W3
+</code></pre>
+</div>
+<p>
+? または空欄を指定するとOS標準のフォールバックを使用します。指定したフォントにも含まれない文字はOS標準のフォールバックで表示します。
+</p>
+
 </section>
 
 <section id="basic_others">
@@ -871,6 +887,7 @@ end tell
 <h2>権利</h2>
 <p>Ganpiは MIT License の下で公開されています。</p>
 <p>ライセンス条件の範囲内で、ソフトウェアを自由に使用・改変・再配布することができます。</p>
+<p>Ganpiは文字境界などの判定にlibgrapheme（ISC License）を使用しています。ライセンス全文はアプリケーションに同梱の <a href="LICENSE-libgrapheme.txt">LICENSE-libgrapheme.txt</a> を参照して下さい。</p>
 
 <p>
 Ganpi is released under the MIT License.

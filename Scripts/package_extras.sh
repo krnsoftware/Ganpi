@@ -22,6 +22,7 @@ git -C "$repo" archive --format=tar "$commit" -- \
     Ganpi/Resources/default.ini Ganpi/Resources/usermenu.txt \
     Ganpi/Resources/Keymaps Ganpi/Resources/Keywords \
     Ganpi/Resources/completion Ganpi/Resources/Help \
+    Ganpi/Libraries/libkindstring/vendor/libgrapheme/LICENSE-libgrapheme.txt \
     Ganpi.xcodeproj/project.pbxproj \
     ResourcesSrc/available_selectors.json \
     Scripts/generate_available_selectors.swift Extras/scripts \
@@ -62,6 +63,7 @@ cp "$resources/default.ini" "$resources/usermenu.txt" "$extras/"
 for dir in Keymaps Keywords completion Help; do
     cp -R "$resources/$dir" "$extras/$dir"
 done
+cp "$source_dir/Ganpi/Libraries/libkindstring/vendor/libgrapheme/LICENSE-libgrapheme.txt" "$extras/Help/"
 cp -R "$source_dir/Extras/scripts" "$extras/scripts"
 
 # Generate the selector reference from the same release commit.
